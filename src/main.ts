@@ -1800,7 +1800,6 @@ class MyCloudSyncSettingTab extends PluginSettingTab {
       return;
     }
 
-    new Setting(containerEl).setName("General").setHeading();
 
     new Setting(containerEl)
       .setName("Cloud provider")
