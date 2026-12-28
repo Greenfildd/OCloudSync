@@ -1,6 +1,12 @@
+import type { EncryptionMethod } from "./types";
+
 const MAGIC = new Uint8Array([0x4d, 0x43, 0x53, 0x31]); // MCS1
 const SALT_LENGTH = 16;
 const IV_LENGTH = 12;
+const GCM_TAG_BYTES = 16;
+const CBC_BLOCK_BYTES = 16;
+const OPENSSL_SALT_BYTES = 8;
+const pathEncoder = new TextEncoder();
 const ITERATIONS = 310_000;
 const PATH_PREFIX = "~mcs1~";
 const OPENSSL_MAGIC = new Uint8Array([0x53, 0x61, 0x6c, 0x74, 0x65, 0x64, 0x5f, 0x5f]); // Salted__
@@ -48,7 +54,7 @@ export async function encryptFile(data: ArrayBuffer, password: string): Promise<
 
 async function encryptOpenSsl(data: ArrayBuffer, password: string): Promise<ArrayBuffer> {
   const crypto = webCrypto();
-  const salt = crypto.getRandomValues(new Uint8Array(8));
+  const salt = crypto.getRandomValues(new Uint8Array(OPENSSL_SALT_BYTES));
   const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
   const saltBuffer = toArrayBuffer(salt);
   const derived = new Uint8Array(await crypto.subtle.deriveBits(
@@ -68,8 +74,8 @@ async function encryptOpenSsl(data: ArrayBuffer, password: string): Promise<Arra
 }
 
 async function decryptOpenSsl(data: Uint8Array, password: string): Promise<ArrayBuffer> {
-  const headerLength = OPENSSL_MAGIC.length + 8;
-  if (data.length < headerLength + 16 || !OPENSSL_MAGIC.every((byte, index) => data[index] === byte)) {
+  const headerLength = OPENSSL_MAGIC.length + OPENSSL_SALT_BYTES;
+  if (data.length < headerLength + CBC_BLOCK_BYTES || !OPENSSL_MAGIC.every((byte, index) => data[index] === byte)) {
     throw new Error("Could not decrypt OpenSSL-format data. The encrypted file may be damaged.");
   }
   const salt = data.slice(OPENSSL_MAGIC.length, headerLength);
@@ -100,7 +106,7 @@ export async function decryptFile(data: ArrayBuffer, password: string): Promise<
   // as plaintext; all subsequent uploads are still encrypted by writeRemote.
   // A recognized header with invalid/truncated ciphertext remains an error.
   if (!MAGIC.every((byte, index) => input[index] === byte)) return data;
-  if (input.length < headerLength + 16) {
+  if (input.length < headerLength + GCM_TAG_BYTES) {
     throw new Error("Could not decrypt remote file. The encrypted file may be damaged.");
   }
   const salt = input.slice(MAGIC.length, MAGIC.length + SALT_LENGTH);
@@ -129,7 +135,7 @@ async function getPathKeys(password: string): Promise<{ enc: CryptoKey; mac: Cry
 
 async function pathIv(name: string, mac: CryptoKey): Promise<Uint8Array> {
   const digest = new Uint8Array(await webCrypto().subtle.sign("HMAC", mac, new TextEncoder().encode(name)));
-  return digest.slice(0, 12);
+  return digest.slice(0, IV_LENGTH);
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -142,6 +148,21 @@ function fromBase64Url(value: string): Uint8Array {
   const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
   const binary = atob(base64 + "=".repeat((4 - base64.length % 4) % 4));
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+export function exceedsEncryptedFolderNameLimit(path: string, method: EncryptionMethod, limit: number): boolean {
+  if (limit === 0) return false;
+  return path.split("/").slice(0, -1).some((folder) => {
+    if (!folder) return false;
+    const bytes = pathEncoder.encode(folder).byteLength;
+    const isOpenSsl = method === "openssl-aes-cbc";
+    const prefix = isOpenSsl ? OPENSSL_PATH_PREFIX : PATH_PREFIX;
+    const payloadBytes = isOpenSsl
+      ? OPENSSL_MAGIC.length + OPENSSL_SALT_BYTES + (Math.floor(bytes / CBC_BLOCK_BYTES) + 1) * CBC_BLOCK_BYTES
+      : IV_LENGTH + bytes + GCM_TAG_BYTES;
+    // The encoded name uses unpadded Base64url, with ASCII-only output.
+    return prefix.length + Math.ceil(payloadBytes * 4 / 3) > limit;
+  });
 }
 
 export async function encryptPath(path: string, password: string, method: "aes-gcm" | "openssl-aes-cbc" = "aes-gcm"): Promise<string> {
@@ -186,8 +207,8 @@ export async function decryptPath(path: string, password: string): Promise<strin
     if (!part || !part.startsWith(PATH_PREFIX)) return part;
     try {
       const input = fromBase64Url(part.slice(PATH_PREFIX.length));
-      const iv = input.slice(0, 12);
-      const plain = await webCrypto().subtle.decrypt({ name: "AES-GCM", iv }, enc, input.slice(12));
+      const iv = input.slice(0, IV_LENGTH);
+      const plain = await webCrypto().subtle.decrypt({ name: "AES-GCM", iv }, enc, input.slice(IV_LENGTH));
       const name = new TextDecoder("utf-8", { fatal: true }).decode(plain);
       const expectedIv = await pathIv(name, mac);
       if (!expectedIv.every((byte, i) => byte === iv[i])) throw new Error("Invalid encrypted path");

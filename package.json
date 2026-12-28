@@ -1,16 +1,17 @@
 {
   "name": "OCloudSync",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "An Obsidian plugin for synchronizing vaults with cloud storage",
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/main.ts --bundle --outfile=main.js --external:obsidian --external:http --format=cjs --platform=browser --target=es2020",
+    "build": "tsc --noEmit && esbuild src/main.ts --bundle --outfile=main.js --external:obsidian --external:http --external:node:* --format=cjs --platform=browser --target=es2020",
     "lint": "eslint src/**/*.ts",
-    "dev": "esbuild src/main.ts --bundle --outfile=main.js --external:obsidian --external:http --format=cjs --platform=browser --target=es2020 --watch",
+    "dev": "esbuild src/main.ts --bundle --outfile=main.js --external:obsidian --external:http --external:node:* --format=cjs --platform=browser --target=es2020 --watch",
     "test": "tsx --test tests/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.6",
     "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "obsidian": "^1.7.2",
@@ -19,6 +20,9 @@
     "typescript-eslint": "^8.72.1"
   },
   "dependencies": {
+    "fflate": "^0.8.3",
+    "jsqr": "^1.4.0",
+    "qrcode": "^1.5.4",
     "yjs": "^13.6.33"
   }
 }

@@ -1,9 +1,9 @@
 {
   "id": "ocloudsync",
   "name": "OCloudSync",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "minAppVersion": "1.7.2",
-  "description": "Synchronize vault files with WebDAV, Google Drive, S3, Azure Blob, Dropbox, Box, pCloud, Yandex Disk, Webdis, or OneDrive.",
+  "description": "Synchronize vault files with WebDAV, Google Drive, S3, Azure Blob, Dropbox, Box, pCloud, Yandex Disk, Webdis, OneDrive, or GitHub.",
   "author": "Greenfildd",
   "authorUrl": "https://github.com/Greenfildd",
   "isDesktopOnly": false

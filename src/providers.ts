@@ -3,7 +3,37 @@ import type {
   CloudProvider,
   FileEntry,
   PluginSettings,
+  StorageQuota,
+  WebDavConnection,
 } from "./types";
+
+import { CloudStorageFullError, checkStorageCapacity } from "./cloud-errors";
+import { quotaFromUsage, storageBytes } from "./storage-usage";
+import { GitHubProvider } from "./github";
+import { isNamedWebDavProvider, NAMED_WEBDAV_SETUP } from "./named-webdav";
+
+// Obsidian loads plugins as CommonJS. Keep Node's HTTP module lazy for mobile.
+function loadDesktopHttp(): typeof import("http") {
+  return require("http") as typeof import("http");
+}
+
+function singleSignIn<Args extends unknown[]>(
+  connect: (...args: Args) => Promise<void>,
+  reopen?: (notify: (message: string) => void) => void,
+) {
+  let pending: Promise<void> | undefined;
+  const start = (...args: Args) => {
+    pending ??= connect(...args).finally(() => { pending = undefined; });
+    return pending;
+  };
+  return Object.assign(start, {
+    resume(notify = (message: string) => { new Notice(message); }): boolean {
+      if (!pending) return false;
+      reopen?.(notify);
+      return true;
+    },
+  });
+}
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
@@ -28,8 +58,9 @@ function encodePath(path: string): string {
   return cleanPath(path).split("/").map(encodeURIComponent).join("/");
 }
 
-function assertSuccess(status: number, message: string): void {
+function assertSuccess(status: number, message: string, details?: string): void {
   if (status < 200 || status >= 300) {
+    checkStorageCapacity(status, details);
     throw new Error(`${message} (HTTP ${status})`);
   }
 }
@@ -57,8 +88,10 @@ export class WebDavProvider implements CloudProvider {
   private readonly rootPath: string;
   private readonly rootUrl: URL;
   private readonly headers: Record<string, string>;
+  private readonly folders = new Map<string, Promise<void>>();
+  private folderCreation: Promise<void> = Promise.resolve();
 
-  constructor(settings: PluginSettings) {
+  constructor(settings: WebDavConnection & Pick<PluginSettings, "remoteFolder">) {
     if (!settings.webdavUrl.trim()) {
       throw new Error("Enter a WebDAV server URL in plugin settings.");
     }
@@ -110,15 +143,37 @@ export class WebDavProvider implements CloudProvider {
     });
   }
 
-  private async ensureFolder(path: string): Promise<void> {
-    const parts = cleanPath(path).split("/").filter(Boolean);
-    let current = "";
-    for (const part of parts) {
-      current = current ? `${current}/${part}` : part;
-      const response = await this.request(`${this.url(current)}/`, "MKCOL");
+  private async requestWrite(url: string, method: "MKCOL" | "PUT" | "DELETE", body?: ArrayBuffer, headers?: Record<string, string>) {
+    let response = await this.request(url, method, body, headers);
+    for (const delay of [300, 600, 1200, 2400]) {
+      if (response.status !== 423) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      response = await this.request(url, method, body, headers);
+    }
+    return response;
+  }
+
+  private ensureCollection(url: string, path: string): Promise<void> {
+    const existing = this.folders.get(url);
+    if (existing) return existing;
+
+    // Serialize MKCOL requests, while allowing parallel uploads after creation.
+    const creation = this.folderCreation.then(async () => {
+      const response = await this.requestWrite(url, "MKCOL");
       if (response.status !== 405 && response.status !== 301) {
-        assertSuccess(response.status, `Could not create WebDAV folder "${current}"`);
+        assertSuccess(response.status, `Could not create WebDAV folder "${path}"`, response.status >= 400 ? response.text : undefined);
       }
+    });
+    this.folders.set(url, creation);
+    this.folderCreation = creation.catch(() => { this.folders.delete(url); });
+    return creation;
+  }
+
+  private async ensureFolder(path: string): Promise<void> {
+    let current = "";
+    for (const part of cleanPath(path).split("/").filter(Boolean)) {
+      current = current ? `${current}/${part}` : part;
+      await this.ensureCollection(`${this.url(current)}/`, current);
     }
   }
 
@@ -126,18 +181,42 @@ export class WebDavProvider implements CloudProvider {
     let current = this.baseUrl.pathname;
     for (const segment of this.rootPath.split("/").filter(Boolean)) {
       current = `${current.replace(/\/+$/, "")}/${encodeURIComponent(segment)}`;
-      const response = await this.request(
-        new URL(`${current}/`, this.baseUrl).toString(),
-        "MKCOL"
-      );
-      if (response.status !== 405 && response.status !== 301) {
-        assertSuccess(response.status, `Could not create WebDAV folder "${segment}"`);
-      }
+      await this.ensureCollection(new URL(`${current}/`, this.baseUrl).toString(), segment);
     }
   }
 
-  async list(): Promise<FileEntry[]> {
-    await this.ensureRootFolder();
+  async storageQuota(): Promise<StorageQuota> {
+    const url = new URL(this.rootUrl);
+    const basePath = this.baseUrl.pathname;
+    while (true) {
+      const response = await this.request(url.toString(), "PROPFIND",
+        '<d:propfind xmlns:d="DAV:"><d:prop><d:quota-available-bytes/><d:quota-used-bytes/></d:prop></d:propfind>',
+        { Depth: "0", "Content-Type": "application/xml; charset=utf-8" });
+      if (response.status === 200 || response.status === 207) {
+        const xml = new DOMParser().parseFromString(response.text, "application/xml");
+        if (xml.getElementsByTagName("parsererror").length > 0) {
+          throw new Error("The WebDAV server returned invalid quota XML.");
+        }
+
+        let remaining: number | undefined;
+        let used: number | undefined;
+        for (const propstat of Array.from(xml.getElementsByTagNameNS("DAV:", "propstat"))) {
+          if (!/\s200(?:\s|$)/.test(findDescendant(propstat, "status")?.textContent ?? "")) continue;
+          remaining ??= storageBytes(findDescendant(propstat, "quota-available-bytes")?.textContent);
+          used ??= storageBytes(findDescendant(propstat, "quota-used-bytes")?.textContent);
+        }
+        if (remaining !== undefined) return { remaining, total: used === undefined ? undefined : remaining + used };
+      } else if (![403, 404, 405, 501].includes(response.status) || url.pathname === basePath) {
+        assertSuccess(response.status, "Could not read the WebDAV quota");
+      }
+
+      if (url.pathname === basePath) return {};
+      url.pathname = url.pathname.slice(0, url.pathname.lastIndexOf("/", url.pathname.length - 2) + 1);
+    }
+  }
+
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
+    if (createMissingFolder) await this.ensureRootFolder();
     const entries: FileEntry[] = [];
     const folders = [""];
     const visited = new Set<string>();
@@ -154,8 +233,9 @@ export class WebDavProvider implements CloudProvider {
         `<?xml version="1.0" encoding="utf-8" ?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>`,
         { Depth: "1", "Content-Type": "application/xml; charset=utf-8" }
       );
+      if (!createMissingFolder && !folder && this.rootPath && response.status === 404) return [];
       if (response.status !== 207 && response.status !== 200) {
-        assertSuccess(response.status, "Could not list WebDAV folder");
+        assertSuccess(response.status, "Could not list WebDAV folder", response.status >= 400 ? response.text : undefined);
       }
 
       const document = new DOMParser().parseFromString(response.text, "application/xml");
@@ -214,7 +294,7 @@ export class WebDavProvider implements CloudProvider {
 
   async read(path: string): Promise<ArrayBuffer> {
     const response = await this.request(this.url(path), "GET");
-    assertSuccess(response.status, `Could not download "${path}" from WebDAV`);
+    assertSuccess(response.status, `Could not download "${path}" from WebDAV`, response.status >= 400 ? response.text : undefined);
     return response.arrayBuffer;
   }
 
@@ -224,15 +304,15 @@ export class WebDavProvider implements CloudProvider {
     if (parent) {
       await this.ensureFolder(parent);
     }
-    const response = await this.request(this.url(clean), "PUT", data, {
+    const response = await this.requestWrite(this.url(clean), "PUT", data, {
       "Content-Type": "application/octet-stream",
     });
-    assertSuccess(response.status, `Could not upload "${path}" to WebDAV`);
+    assertSuccess(response.status, `Could not upload "${path}" to WebDAV`, response.status >= 400 ? response.text : undefined);
   }
 
   async delete(path: string): Promise<void> {
-    const response = await this.request(this.url(path), "DELETE");
-    if (response.status !== 404) assertSuccess(response.status, `Could not delete "${path}" from WebDAV`);
+    const response = await this.requestWrite(this.url(path), "DELETE");
+    if (response.status !== 404) assertSuccess(response.status, `Could not delete "${path}" from WebDAV`, response.status >= 400 ? response.text : undefined);
   }
 }
 
@@ -335,6 +415,7 @@ export class GoogleDriveProvider implements CloudProvider {
       throw: false,
     });
     if (response.status < 200 || response.status >= 300) {
+      checkStorageCapacity(response.status, response.text);
       const detail = response.text.slice(0, 300);
       throw new Error(`Google Drive request failed (HTTP ${response.status}): ${detail}`);
     }
@@ -366,7 +447,9 @@ export class GoogleDriveProvider implements CloudProvider {
     return found;
   }
 
-  private async findOrCreateFolder(parentId: string, name: string): Promise<string> {
+  private async findOrCreateFolder(parentId: string, name: string): Promise<string>;
+  private async findOrCreateFolder(parentId: string, name: string, create: boolean): Promise<string | undefined>;
+  private async findOrCreateFolder(parentId: string, name: string, create = true): Promise<string | undefined> {
     const existing = (await this.filesInFolder(parentId, name)).filter(
       (file) => file.mimeType === DRIVE_FOLDER_MIME
     );
@@ -376,6 +459,7 @@ export class GoogleDriveProvider implements CloudProvider {
     if (existing.length === 1) {
       return existing[0].id;
     }
+    if (!create) return undefined;
     const response = await this.api(
       `${DRIVE_API}/files`,
       "POST",
@@ -385,7 +469,9 @@ export class GoogleDriveProvider implements CloudProvider {
     return (response.json as DriveFile).id;
   }
 
-  private async ensureRootFolder(): Promise<string> {
+  private async ensureRootFolder(): Promise<string>;
+  private async ensureRootFolder(create: boolean): Promise<string | undefined>;
+  private async ensureRootFolder(create = true): Promise<string | undefined> {
     if (this.rootFolderId) {
       return this.rootFolderId;
     }
@@ -393,15 +479,24 @@ export class GoogleDriveProvider implements CloudProvider {
     let path = "";
     for (const segment of cleanPath(this.settings.remoteFolder).split("/").filter(Boolean)) {
       path = path ? `${path}/${segment}` : segment;
-      parentId = await this.findOrCreateFolder(parentId, segment);
+      const folderId = await this.findOrCreateFolder(parentId, segment, create);
+      if (!folderId) return undefined;
+      parentId = folderId;
       this.folderIds.set(path, parentId);
     }
     this.rootFolderId = parentId;
     return parentId;
   }
 
-  async list(): Promise<FileEntry[]> {
-    const rootId = await this.ensureRootFolder();
+  async storageQuota(): Promise<StorageQuota> {
+    const response = await this.api(`${DRIVE_API}/about?fields=storageQuota`);
+    const { storageQuota } = response.json as { storageQuota?: { limit?: string; usage?: string } };
+    return quotaFromUsage(storageQuota?.limit, storageQuota?.usage);
+  }
+
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
+    const rootId = await this.ensureRootFolder(createMissingFolder);
+    if (!rootId) return [];
     const entries: FileEntry[] = [];
     const queue: Array<{ id: string; path: string }> = [{ id: rootId, path: "" }];
 
@@ -593,7 +688,7 @@ export class S3Provider implements CloudProvider {
       const query: Record<string, string> = { "list-type": "2", prefix };
       if (token) query["continuation-token"] = token;
       const page = await this.signedRequest("GET", "", query);
-      assertSuccess(page.status, "Could not list S3 bucket");
+      assertSuccess(page.status, "Could not list S3 bucket", page.status >= 400 ? page.text : undefined);
       const document = new DOMParser().parseFromString(page.text, "application/xml");
       if (document.getElementsByTagName("parsererror").length) throw new Error("S3 returned invalid listing XML.");
       for (const item of Array.from(document.getElementsByTagName("Contents"))) {
@@ -613,18 +708,18 @@ export class S3Provider implements CloudProvider {
 
   async read(path: string): Promise<ArrayBuffer> {
     const response = await this.signedRequest("GET", this.key(path));
-    assertSuccess(response.status, `Could not download S3 object "${path}"`);
+    assertSuccess(response.status, `Could not download S3 object "${path}"`, response.status >= 400 ? response.text : undefined);
     return response.arrayBuffer;
   }
 
   async write(path: string, data: ArrayBuffer): Promise<void> {
     const response = await this.signedRequest("PUT", this.key(path), {}, data);
-    assertSuccess(response.status, `Could not upload S3 object "${path}"`);
+    assertSuccess(response.status, `Could not upload S3 object "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 
   async delete(path: string): Promise<void> {
     const response = await this.signedRequest("DELETE", this.key(path));
-    if (response.status !== 404) assertSuccess(response.status, `Could not delete S3 object "${path}"`);
+    if (response.status !== 404) assertSuccess(response.status, `Could not delete S3 object "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 }
 
@@ -678,7 +773,7 @@ export class AzureBlobProvider implements CloudProvider {
       const query: Record<string, string> = { restype: "container", comp: "list", prefix: prefix ? `${prefix}/` : "" };
       if (marker) query.marker = marker;
       const response = await this.request(this.url("", query, false), "GET", undefined, { "x-ms-version": "2023-11-03" });
-      assertSuccess(response.status, "Could not list Azure Blob container");
+      assertSuccess(response.status, "Could not list Azure Blob container", response.status >= 400 ? response.text : undefined);
       const document = new DOMParser().parseFromString(response.text, "application/xml");
       if (document.getElementsByTagName("parsererror").length) throw new Error("Azure returned invalid blob listing XML.");
       for (const blob of Array.from(document.getElementsByTagName("Blob"))) {
@@ -698,7 +793,7 @@ export class AzureBlobProvider implements CloudProvider {
 
   async read(path: string): Promise<ArrayBuffer> {
     const response = await this.request(this.url(path), "GET", undefined, { "x-ms-version": "2023-11-03" });
-    assertSuccess(response.status, `Could not download Azure blob "${path}"`);
+    assertSuccess(response.status, `Could not download Azure blob "${path}"`, response.status >= 400 ? response.text : undefined);
     return response.arrayBuffer;
   }
 
@@ -708,12 +803,12 @@ export class AzureBlobProvider implements CloudProvider {
       "x-ms-blob-type": "BlockBlob",
       "Content-Type": "application/octet-stream",
     });
-    assertSuccess(response.status, `Could not upload Azure blob "${path}"`);
+    assertSuccess(response.status, `Could not upload Azure blob "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 
   async delete(path: string): Promise<void> {
     const response = await this.request(this.url(path), "DELETE", undefined, { "x-ms-version": "2023-11-03" });
-    if (response.status !== 404) assertSuccess(response.status, `Could not delete Azure blob "${path}"`);
+    if (response.status !== 404) assertSuccess(response.status, `Could not delete Azure blob "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 }
 
@@ -725,9 +820,30 @@ interface DropboxEntry {
   client_modified?: string;
 }
 
+const DROPBOX_SCOPES = ["account_info.read", "files.metadata.read", "files.content.read", "files.content.write"];
+
+function dropboxPermissionError(scopes: string): Error {
+  return new Error(`Dropbox requires ${scopes}. Enable the permission in Dropbox App Console → Permissions, save it, then choose Reconnect Dropbox in OCloudSync.`);
+}
+
+function verifyDropboxScopes(scope: unknown): void {
+  if (typeof scope !== "string") return;
+  const granted = new Set(scope.split(/\s+/));
+  const missing = DROPBOX_SCOPES.filter((required) => !granted.has(required));
+  if (missing.length) throw dropboxPermissionError(missing.join(", "));
+}
+
 export class DropboxProvider implements CloudProvider {
   private readonly settings: PluginSettings;
   private readonly root: string;
+  private readonly knownFolders = new Set<string>();
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  private serializeWrite(operation: () => Promise<void>): Promise<void> {
+    const next = this.writeQueue.then(operation);
+    this.writeQueue = next.catch(() => {});
+    return next;
+  }
 
   constructor(settings: PluginSettings) {
     if (!settings.dropboxAppKey.trim() || !settings.dropboxRefreshToken) {
@@ -750,8 +866,9 @@ export class DropboxProvider implements CloudProvider {
       }).toString(),
       throw: false,
     });
-    const data = response.json as { access_token?: string; expires_in?: number; error_description?: string };
+    const data = response.json as { access_token?: string; expires_in?: number; error_description?: string; scope?: string };
     if (response.status < 200 || response.status >= 300 || !data.access_token) throw new Error(`Dropbox token refresh failed: ${data.error_description ?? response.status}`);
+    verifyDropboxScopes(data.scope);
     this.settings.dropboxAccessToken = data.access_token;
     this.settings.dropboxAccessTokenExpiresAt = Date.now() + (data.expires_in ?? 14_400) * 1000;
     return data.access_token;
@@ -759,18 +876,35 @@ export class DropboxProvider implements CloudProvider {
 
   private async api(endpoint: string, arg: unknown, body?: ArrayBuffer, contentEndpoint = false, allowConflict = false) {
     const token = await this.accessToken();
-    const response = await requestUrl({
+    const send = () => requestUrl({
       url: `${contentEndpoint ? "https://content.dropboxapi.com" : "https://api.dropboxapi.com"}/2/${endpoint}`,
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
-        "Dropbox-API-Arg": JSON.stringify(arg),
-        ...(contentEndpoint ? { "Content-Type": "application/octet-stream" } : {}),
+        ...(contentEndpoint ? { "Dropbox-API-Arg": JSON.stringify(arg) } : {}),
       },
-      contentType: contentEndpoint ? undefined : "application/json",
-      body,
+      contentType: contentEndpoint ? (body ? "application/octet-stream" : undefined) : "application/json",
+      body: contentEndpoint ? body : JSON.stringify(arg),
       throw: false,
     });
+    let response = await send();
+    for (let attempt = 0; response.status === 429 && attempt < 4; attempt++) {
+      const header = Object.entries(response.headers ?? {}).find(([name]) => name.toLowerCase() === "retry-after")?.[1];
+      let reportedSeconds = 0;
+      try {
+        const { error } = JSON.parse(response.text) as { error?: { retry_after?: number } };
+        reportedSeconds = Number(error?.retry_after) || 0;
+      } catch { /* Some Dropbox errors have no JSON body. */ }
+      const delay = Math.max(Number(header) * 1000 || 0, reportedSeconds * 1000, 500 * 2 ** attempt);
+      if (delay > 60_000) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      response = await send();
+    }
+    if ([400, 401, 403].includes(response.status) && /missing_scope|required scope|not have the required scope/i.test(response.text)) {
+      const scopes = DROPBOX_SCOPES.filter((scope) => response.text.includes(scope));
+      throw dropboxPermissionError(scopes.length ? scopes.join(", ") : DROPBOX_SCOPES.join(", "));
+    }
+    if (response.status >= 400) checkStorageCapacity(response.status, response.text);
     if (allowConflict && response.status === 409) return response;
     if (response.status < 200 || response.status >= 300) throw new Error(`Dropbox ${endpoint} failed (HTTP ${response.status}): ${response.text.slice(0, 250)}`);
     return response;
@@ -784,18 +918,51 @@ export class DropboxProvider implements CloudProvider {
     let current = "";
     for (const segment of cleanPath(path).split("/").filter(Boolean)) {
       current = current ? `${current}/${segment}` : segment;
-      await this.api("files/create_folder_v2", { path: `/${current}`, autorename: false }, undefined, false, true);
+      if (this.knownFolders.has(current.toLowerCase())) continue;
+      const response = await this.api("files/create_folder_v2", { path: `/${current}`, autorename: false }, undefined, false, true);
+      if (response.status === 409 && !/path\/conflict\/folder(?:\/|$)/.test(response.text)) {
+        throw new Error(`Dropbox could not create folder "/${current}": ${response.text.slice(0, 250)}`);
+      }
+      this.knownFolders.add(current.toLowerCase());
     }
   }
 
-  async list(): Promise<FileEntry[]> {
-    await this.ensureFolder(this.root);
+  async storageQuota(): Promise<StorageQuota> {
+    const response = await this.api("users/get_space_usage", null);
+    type Allocation = { allocated?: number; used?: number; user_within_team_space_allocated?: number };
+    const { used, allocation } = response.json as {
+      used?: number;
+      allocation?: Allocation & { ".tag"?: string; individual?: Allocation; team?: Allocation };
+    };
+    if (allocation?.[".tag"] === "individual") return quotaFromUsage((allocation.individual ?? allocation).allocated, used);
+    if (allocation?.[".tag"] !== "team") return {};
+    const team = allocation.team ?? allocation;
+    const shared = quotaFromUsage(team.allocated, team.used);
+    const cap = storageBytes(team.user_within_team_space_allocated);
+    if (!cap) return shared;
+    const member = quotaFromUsage(cap, used);
+    return {
+      total: Math.min(cap, shared.total ?? cap),
+      remaining: member.remaining !== undefined && shared.remaining !== undefined
+        ? Math.min(member.remaining, shared.remaining) : undefined,
+    };
+  }
+
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
+    if (createMissingFolder) await this.serializeWrite(() => this.ensureFolder(this.root));
     const entries: FileEntry[] = [];
-    let page = await this.api("files/list_folder", { path: this.root ? `/${this.root}` : "", recursive: true, include_deleted: false });
+    let page = await this.api("files/list_folder", { path: this.root ? `/${this.root}` : "", recursive: true, include_deleted: false }, undefined, false, !createMissingFolder);
+    if (!createMissingFolder && page.status === 409) {
+      const { error_summary } = page.json as { error_summary?: string };
+      if (this.root && /^path\/not_found(?:\/|$)/.test(error_summary ?? "")) return [];
+      throw new Error("Could not read the Dropbox sync folder.");
+    }
     let data = page.json as { entries?: DropboxEntry[]; has_more?: boolean; cursor?: string };
     const addEntries = (items: DropboxEntry[]) => {
       for (const item of items) {
-        if (item[".tag"] !== "file" || !item.path_display) continue;
+        if (!item.path_display) continue;
+        if (item[".tag"] === "folder") this.knownFolders.add(cleanPath(item.path_display).toLowerCase());
+        if (item[".tag"] !== "file") continue;
         const rootPrefix = this.root ? `/${this.root}/` : "/";
         if (!item.path_display.startsWith(rootPrefix)) continue;
         const path = item.path_display.slice(rootPrefix.length);
@@ -816,23 +983,27 @@ export class DropboxProvider implements CloudProvider {
   }
 
   async write(path: string, data: ArrayBuffer, mtime: number): Promise<void> {
-    const parent = cleanPath(path).split("/").slice(0, -1).join("/");
-    await this.ensureFolder([this.root, parent].filter(Boolean).join("/"));
-    await this.api("files/upload", {
-      path: this.path(path), mode: "overwrite", autorename: false, mute: true, strict_conflict: true,
-      client_modified: new Date(mtime).toISOString(),
-    }, data, true);
+    await this.serializeWrite(async () => {
+      const parent = cleanPath(path).split("/").slice(0, -1).join("/");
+      await this.ensureFolder([this.root, parent].filter(Boolean).join("/"));
+      await this.api("files/upload", {
+        path: this.path(path), mode: "overwrite", autorename: false, mute: true, strict_conflict: true,
+        client_modified: new Date(mtime).toISOString(),
+      }, data, true);
+    });
   }
 
   async delete(path: string): Promise<void> {
-    await this.api("files/delete_v2", { path: this.path(path) });
+    await this.serializeWrite(async () => {
+      await this.api("files/delete_v2", { path: this.path(path) });
+    });
   }
 }
 
 class AuthorizationCodeModal extends Modal {
   private code = "";
   private settled = false;
-  constructor(app: App, private readonly provider: string, private readonly finish: (code: string) => void) { super(app); }
+  constructor(app: App, private readonly provider: string, private readonly finish: (code: string) => void, private readonly notify: (message: string) => void) { super(app); }
 
   onOpen(): void {
     this.contentEl.createEl("h2", { text: `Connect ${this.provider}` });
@@ -841,7 +1012,7 @@ class AuthorizationCodeModal extends Modal {
       text.setPlaceholder("Paste code").onChange((value) => { this.code = value.trim(); });
     });
     new Setting(this.contentEl).addButton((button) => button.setButtonText("Connect").setCta().onClick(() => {
-      if (!this.code) { new Notice("Paste the authorization code first."); return; }
+      if (!this.code) { this.notify("Paste the authorization code first."); return; }
       this.settled = true;
       this.finish(this.code);
       this.close();
@@ -854,18 +1025,16 @@ class AuthorizationCodeModal extends Modal {
   }
 }
 
-function requestDropboxCode(app: App, authUrl: string): Promise<string> {
+function requestDropboxCode(app: App, authUrl: string, notify: (message: string) => void): Promise<string> {
   return new Promise((resolve) => {
-    const modal = new AuthorizationCodeModal(app, "Dropbox", resolve);
+    const modal = new AuthorizationCodeModal(app, "Dropbox", resolve, notify);
     modal.open();
     window.open(authUrl);
   });
 }
 
-export async function connectDropbox(settings: PluginSettings, app: App): Promise<void> {
+export const connectDropbox = singleSignIn(async (settings: PluginSettings, app: App, notify: (message: string) => void = (message) => { new Notice(message); }): Promise<void> => {
   if (!settings.dropboxAppKey.trim()) throw new Error("Enter a Dropbox app key before connecting.");
-  const redirectUri = "http://localhost:53683/dropbox-callback";
-  const http = Platform.isDesktop ? await import("http") : undefined;
   const verifierBytes = crypto.getRandomValues(new Uint8Array(48));
   const verifier = btoa(String.fromCharCode(...verifierBytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const challengeBytes = await crypto.subtle.digest("SHA-256", encoder.encode(verifier));
@@ -873,39 +1042,14 @@ export async function connectDropbox(settings: PluginSettings, app: App): Promis
   const authUrl = new URL("https://www.dropbox.com/oauth2/authorize");
   authUrl.search = new URLSearchParams({
     client_id: settings.dropboxAppKey.trim(),
-    ...(Platform.isMobile ? {} : { redirect_uri: redirectUri }),
     response_type: "code",
     code_challenge: challenge,
     code_challenge_method: "S256",
     token_access_type: "offline",
-    scope: "account_info.read files.metadata.read files.content.read files.content.write",
+    scope: DROPBOX_SCOPES.join(" "),
   }).toString();
-  const state = Array.from(crypto.getRandomValues(new Uint8Array(24))).map((value) => value.toString(16).padStart(2, "0")).join("");
-  if (!Platform.isMobile) authUrl.searchParams.set("state", state);
-  const code = Platform.isMobile
-    ? await requestDropboxCode(app, authUrl.toString())
-    : await new Promise<string>((resolve, reject) => {
-    if (!http) { reject(new Error("Local OAuth callback is unavailable.")); return; }
-    let settled = false;
-    const server = http.createServer((request, response) => {
-      const callback = new URL(request.url ?? "/", redirectUri);
-      if (callback.pathname !== "/dropbox-callback") { response.writeHead(404).end("Not found."); return; }
-      if (callback.searchParams.get("state") !== state) { response.writeHead(400).end("Sign-in state mismatch."); return; }
-      const error = callback.searchParams.get("error");
-      const returnedCode = callback.searchParams.get("code");
-      if (error || !returnedCode) {
-        response.writeHead(400).end("Dropbox sign-in was cancelled. Return to Obsidian.");
-        settled = true; window.clearTimeout(timeout); server.close();
-        reject(new Error(error ? `Dropbox sign-in failed: ${error}` : "Dropbox did not return an authorization code."));
-        return;
-      }
-      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end("<p>Dropbox connected. Return to Obsidian.</p>");
-      settled = true; window.clearTimeout(timeout); server.close(); resolve(returnedCode);
-    });
-    const timeout = window.setTimeout(() => { if (!settled) { settled = true; server.close(); reject(new Error("Dropbox sign-in timed out.")); } }, 5 * 60_000);
-    server.once("error", (error) => { if (!settled) { settled = true; window.clearTimeout(timeout); reject(new Error(`Could not start Dropbox sign-in: ${error.message}`)); } });
-    server.listen(53683, "127.0.0.1", () => window.open(authUrl.toString()));
-  });
+  const code = await requestDropboxCode(app, authUrl.toString(), notify);
+  if (!code) throw new Error("Dropbox sign-in was cancelled.");
   const response = await requestUrl({
     url: "https://api.dropbox.com/oauth2/token",
     method: "POST",
@@ -915,18 +1059,18 @@ export async function connectDropbox(settings: PluginSettings, app: App): Promis
       grant_type: "authorization_code",
       code,
       code_verifier: verifier,
-      ...(!Platform.isMobile ? { redirect_uri: redirectUri } : {}),
     }).toString(),
     throw: false,
   });
-  const data = response.json as { access_token?: string; refresh_token?: string; expires_in?: number; error_description?: string };
+  const data = response.json as { access_token?: string; refresh_token?: string; expires_in?: number; error_description?: string; scope?: string };
   if (response.status < 200 || response.status >= 300 || !data.refresh_token || !data.access_token) {
     throw new Error(`Dropbox connection failed: ${data.error_description ?? response.status}`);
   }
+  verifyDropboxScopes(data.scope);
   settings.dropboxRefreshToken = data.refresh_token;
   settings.dropboxAccessToken = data.access_token;
   settings.dropboxAccessTokenExpiresAt = Date.now() + (data.expires_in ?? 14_400) * 1000;
-}
+});
 
 interface GraphItem {
   id: string;
@@ -983,6 +1127,7 @@ export class OneDriveProvider implements CloudProvider {
       contentType,
       throw: false,
     });
+    if (response.status >= 400) checkStorageCapacity(response.status, response.text);
     if (response.status < 200 || response.status >= 300) throw new Error(`Microsoft Graph request failed (HTTP ${response.status}): ${response.text.slice(0, 250)}`);
     return response;
   }
@@ -998,7 +1143,9 @@ export class OneDriveProvider implements CloudProvider {
     return items;
   }
 
-  private async rootFolder(): Promise<string> {
+  private async rootFolder(): Promise<string>;
+  private async rootFolder(create: boolean): Promise<string | undefined>;
+  private async rootFolder(create = true): Promise<string | undefined> {
     if (this.rootId) return this.rootId;
     const driveRoot = this.settings.oneDriveFullAccess
       ? "/me/drive/root?$select=id"
@@ -1009,6 +1156,7 @@ export class OneDriveProvider implements CloudProvider {
       if (existing.length > 1) throw new Error(`OneDrive has duplicate folders named "${segment}".`);
       if (existing.length) parent = existing[0].id;
       else {
+        if (!create) return undefined;
         const created = await this.graph(`/me/drive/items/${encodeURIComponent(parent)}/children`, "POST", JSON.stringify({ name: segment, folder: {}, "@microsoft.graph.conflictBehavior": "fail" }), "application/json");
         parent = (created.json as GraphItem).id;
       }
@@ -1017,9 +1165,18 @@ export class OneDriveProvider implements CloudProvider {
     return parent;
   }
 
-  async list(): Promise<FileEntry[]> {
+  async storageQuota(): Promise<StorageQuota> {
+    const response = await this.graph("/me/drive?$select=quota");
+    const { quota } = response.json as { quota?: { total?: number; remaining?: number; used?: number } };
+    const reported = quotaFromUsage(quota?.total, quota?.used);
+    return { total: reported.total, remaining: storageBytes(quota?.remaining) ?? reported.remaining };
+  }
+
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
+    const root = await this.rootFolder(createMissingFolder);
+    if (!root) return [];
     const output: FileEntry[] = [];
-    const queue: Array<{ id: string; path: string }> = [{ id: await this.rootFolder(), path: "" }];
+    const queue: Array<{ id: string; path: string }> = [{ id: root, path: "" }];
     while (queue.length) {
       const folder = queue.shift()!;
       for (const item of await this.children(folder.id)) {
@@ -1036,7 +1193,9 @@ export class OneDriveProvider implements CloudProvider {
     const root = this.settings.oneDriveFullAccess ? "root" : "special/approot";
     const item = (await this.graph(`/me/drive/${root}:/${pathInDrive}?$select=id,@microsoft.graph.downloadUrl`)).json as GraphItem;
     if (!item["@microsoft.graph.downloadUrl"]) throw new Error(`OneDrive did not return a download URL for "${path}".`);
-    return (await requestUrl({ url: item["@microsoft.graph.downloadUrl"], method: "GET", throw: false })).arrayBuffer;
+    const response = await requestUrl({ url: item["@microsoft.graph.downloadUrl"], method: "GET", throw: false });
+    assertSuccess(response.status, "OneDrive download failed", response.status >= 400 ? response.text : undefined);
+    return response.arrayBuffer;
   }
 
   async write(path: string, data: ArrayBuffer): Promise<void> {
@@ -1121,10 +1280,10 @@ async function connectOneDriveMobile(settings: PluginSettings, app: App): Promis
   throw new Error("Microsoft sign-in code expired. Start the connection again.");
 }
 
-export async function connectOneDrive(settings: PluginSettings, app: App): Promise<void> {
+export const connectOneDrive = singleSignIn(async (settings: PluginSettings, app: App): Promise<void> => {
   if (!settings.oneDriveClientId.trim()) throw new Error("Enter a Microsoft application client ID before connecting.");
   if (Platform.isMobile) return connectOneDriveMobile(settings, app);
-  const http = await import("http");
+  const http = loadDesktopHttp();
   const verifier = Array.from(crypto.getRandomValues(new Uint8Array(48))).map((value) => value.toString(16).padStart(2, "0")).join("");
   const challengeBytes = await crypto.subtle.digest("SHA-256", encoder.encode(verifier));
   const challenge = btoa(String.fromCharCode(...new Uint8Array(challengeBytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -1195,7 +1354,7 @@ export async function connectOneDrive(settings: PluginSettings, app: App): Promi
   settings.oneDriveAccessToken = data.access_token;
   settings.oneDriveRefreshToken = data.refresh_token;
   settings.oneDriveAccessTokenExpiresAt = Date.now() + (data.expires_in ?? 3600) * 1000;
-}
+});
 
 interface YandexResource {
   name: string;
@@ -1239,12 +1398,19 @@ export class YandexDiskProvider implements CloudProvider {
     for (const segment of cleanPath(path).split("/").filter(Boolean)) {
       current = current ? `${current}/${segment}` : segment;
       const response = await this.api(`https://cloud-api.yandex.net/v1/disk/resources?${new URLSearchParams({ path: `disk:/${current}` })}`, "PUT");
-      if (response.status !== 409) assertSuccess(response.status, `Could not create Yandex Disk folder "${current}"`);
+      if (response.status !== 409) assertSuccess(response.status, `Could not create Yandex Disk folder "${current}"`, response.status >= 400 ? response.text : undefined);
     }
   }
 
-  async list(): Promise<FileEntry[]> {
-    await this.ensureFolder(this.root);
+  async storageQuota(): Promise<StorageQuota> {
+    const response = await this.api("https://cloud-api.yandex.net/v1/disk?fields=total_space,used_space");
+    assertSuccess(response.status, "Could not read the Yandex Disk quota");
+    const { total_space, used_space } = response.json as { total_space?: number; used_space?: number };
+    return quotaFromUsage(total_space, used_space);
+  }
+
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
+    if (createMissingFolder) await this.ensureFolder(this.root);
     const output: FileEntry[] = [];
     const queue = [this.root ? `disk:/${this.root}` : "disk:/"];
     while (queue.length) {
@@ -1254,7 +1420,8 @@ export class YandexDiskProvider implements CloudProvider {
       while (offset < total) {
         const params = new URLSearchParams({ path: folderPath, limit: "1000", offset: String(offset), fields: "_embedded.items.name,_embedded.items.path,_embedded.items.type,_embedded.items.modified,_embedded.items.size,_embedded.total" });
         const response = await this.api(`https://cloud-api.yandex.net/v1/disk/resources?${params}`);
-        assertSuccess(response.status, "Could not list Yandex Disk folder");
+        if (!createMissingFolder && this.root && folderPath === `disk:/${this.root}` && response.status === 404) return [];
+        assertSuccess(response.status, "Could not list Yandex Disk folder", response.status >= 400 ? response.text : undefined);
         const page = response.json as YandexResourcePage;
         const items = page._embedded?.items ?? [];
         total = page._embedded?.total ?? items.length;
@@ -1276,11 +1443,11 @@ export class YandexDiskProvider implements CloudProvider {
 
   async read(path: string): Promise<ArrayBuffer> {
     const response = await this.api(`https://cloud-api.yandex.net/v1/disk/resources/download?${new URLSearchParams({ path: this.remotePath(path) })}`);
-    assertSuccess(response.status, `Could not prepare Yandex Disk download for "${path}"`);
+    assertSuccess(response.status, `Could not prepare Yandex Disk download for "${path}"`, response.status >= 400 ? response.text : undefined);
     const href = (response.json as { href?: string }).href;
     if (!href) throw new Error(`Yandex Disk did not return a download link for "${path}".`);
     const download = await requestUrl({ url: href, method: "GET", throw: false });
-    assertSuccess(download.status, `Could not download Yandex Disk file "${path}"`);
+    assertSuccess(download.status, `Could not download Yandex Disk file "${path}"`, download.status >= 400 ? download.text : undefined);
     return download.arrayBuffer;
   }
 
@@ -1288,16 +1455,16 @@ export class YandexDiskProvider implements CloudProvider {
     const parent = cleanPath(path).split("/").slice(0, -1).join("/");
     await this.ensureFolder([this.root, parent].filter(Boolean).join("/"));
     const response = await this.api(`https://cloud-api.yandex.net/v1/disk/resources/upload?${new URLSearchParams({ path: this.remotePath(path), overwrite: "true" })}`);
-    assertSuccess(response.status, `Could not prepare Yandex Disk upload for "${path}"`);
+    assertSuccess(response.status, `Could not prepare Yandex Disk upload for "${path}"`, response.status >= 400 ? response.text : undefined);
     const href = (response.json as { href?: string }).href;
     if (!href) throw new Error(`Yandex Disk did not return an upload link for "${path}".`);
     const upload = await requestUrl({ url: href, method: "PUT", body: data, headers: { "Content-Type": "application/octet-stream" }, throw: false });
-    assertSuccess(upload.status, `Could not upload Yandex Disk file "${path}"`);
+    assertSuccess(upload.status, `Could not upload Yandex Disk file "${path}"`, upload.status >= 400 ? upload.text : undefined);
   }
 
   async delete(path: string): Promise<void> {
     const response = await this.api(`https://cloud-api.yandex.net/v1/disk/resources?${new URLSearchParams({ path: this.remotePath(path), permanently: "true" })}`, "DELETE");
-    if (response.status !== 404) assertSuccess(response.status, `Could not delete Yandex Disk file "${path}"`);
+    if (response.status !== 404) assertSuccess(response.status, `Could not delete Yandex Disk file "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 }
 
@@ -1336,7 +1503,9 @@ export class PCloudProvider implements CloudProvider {
   private async api(method: string, params: Record<string, string> = {}) {
     const query = new URLSearchParams({ ...params, access_token: this.settings.pcloudToken.trim() });
     const response = await requestUrl({ url: `${this.apiHost}/${method}?${query}`, method: "GET", throw: false });
+    if (response.status >= 400) checkStorageCapacity(response.status, response.text);
     const data = response.json as PCloudResponse;
+    if (data.result === 2008) throw new CloudStorageFullError();
     if (response.status < 200 || response.status >= 300 || data.result !== 0) throw new Error(`pCloud ${method} failed: ${data.error ?? `result ${data.result}`}`);
     return data;
   }
@@ -1354,6 +1523,11 @@ export class PCloudProvider implements CloudProvider {
         output.push({ path, mtime: item.modified ? Date.parse(item.modified) || 0 : 0, size: item.size ?? 0, isFolder: false });
       }
     }
+  }
+
+  async storageQuota(): Promise<StorageQuota> {
+    const { quota, usedquota } = await this.api("userinfo") as PCloudResponse & { quota?: number; usedquota?: number };
+    return quotaFromUsage(quota, usedquota);
   }
 
   async list(): Promise<FileEntry[]> {
@@ -1374,7 +1548,7 @@ export class PCloudProvider implements CloudProvider {
     const link = await this.api("getfilelink", { fileid: String(fileId) });
     if (!link.hosts?.length || !link.path) throw new Error(`pCloud did not return a download link for "${path}".`);
     const response = await requestUrl({ url: `https://${link.hosts[0]}${link.path}`, method: "GET", throw: false });
-    assertSuccess(response.status, `Could not download pCloud file "${path}"`);
+    assertSuccess(response.status, `Could not download pCloud file "${path}"`, response.status >= 400 ? response.text : undefined);
     return response.arrayBuffer;
   }
 
@@ -1382,7 +1556,9 @@ export class PCloudProvider implements CloudProvider {
     if (!cleanPath(path)) return 0;
     const params = new URLSearchParams({ path: path ? `/${path}` : "/", access_token: this.settings.pcloudToken.trim() });
     const response = await requestUrl({ url: `${this.apiHost}/createfolderifnotexists?${params}`, method: "GET", throw: false });
+    if (response.status >= 400) checkStorageCapacity(response.status, response.text);
     const data = response.json as PCloudResponse;
+    if (data.result === 2008) throw new CloudStorageFullError();
     if (response.status < 200 || response.status >= 300 || data.result !== 0 || !data.metadata?.folderid) throw new Error(`Could not create pCloud folder "${path}": ${data.error ?? data.result}`);
     return data.metadata.folderid;
   }
@@ -1397,7 +1573,9 @@ export class PCloudProvider implements CloudProvider {
     const suffix = encoder.encode(`\r\n--${boundary}--\r\n`);
     const body = concatenate([prefix, new Uint8Array(data), suffix]);
     const response = await requestUrl({ url: `${this.apiHost}/uploadfile?${query}`, method: "POST", body, headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` }, throw: false });
+    if (response.status >= 400) checkStorageCapacity(response.status, response.text);
     const result = response.json as PCloudResponse;
+    if (result.result === 2008) throw new CloudStorageFullError();
     if (response.status < 200 || response.status >= 300 || result.result !== 0) throw new Error(`pCloud upload failed: ${result.error ?? `result ${result.result}`}`);
   }
 
@@ -1443,7 +1621,7 @@ export class WebdisProvider implements CloudProvider {
     do {
       const scanUrl = new URL(`SCAN/${encodeURIComponent(cursor)}/MATCH/${encodeURIComponent(`${this.prefix}f:*`)}/COUNT/1000.json`, this.baseUrl);
       const response = await requestUrl({ url: scanUrl.toString(), headers: this.headers, throw: false });
-      assertSuccess(response.status, "Could not scan Webdis keys");
+      assertSuccess(response.status, "Could not scan Webdis keys", response.status >= 400 ? response.text : undefined);
       const scan = response.json as { SCAN?: [string, string[]] };
       const [next, keys] = scan.SCAN ?? ["0", []];
       cursor = next;
@@ -1463,23 +1641,25 @@ export class WebdisProvider implements CloudProvider {
 
   async read(path: string): Promise<ArrayBuffer> {
     const response = await this.request(this.commandUrl("GET", this.key(path), true));
-    assertSuccess(response.status, `Could not read Webdis key for "${path}"`);
+    assertSuccess(response.status, `Could not read Webdis key for "${path}"`, response.status >= 400 ? response.text : undefined);
     return response.arrayBuffer;
   }
 
   async write(path: string, data: ArrayBuffer, mtime: number): Promise<void> {
     const content = await this.request(this.commandUrl("SET", this.key(path)), "PUT", data);
-    assertSuccess(content.status, `Could not write Webdis key for "${path}"`);
+    if (/\bOOM command not allowed.*maxmemory/i.test(content.text)) throw new CloudStorageFullError();
+    assertSuccess(content.status, `Could not write Webdis key for "${path}"`, content.status >= 400 ? content.text : undefined);
     const stamp = encoder.encode(`${mtime}:${data.byteLength}`);
     const metadata = await this.request(this.commandUrl("SET", this.key(path, true)), "PUT", toArrayBuffer(stamp));
-    assertSuccess(metadata.status, `Could not update Webdis timestamp for "${path}"`);
+    if (/\bOOM command not allowed.*maxmemory/i.test(metadata.text)) throw new CloudStorageFullError();
+    assertSuccess(metadata.status, `Could not update Webdis timestamp for "${path}"`, metadata.status >= 400 ? metadata.text : undefined);
   }
 
   async delete(path: string): Promise<void> {
     const keys = [this.key(path), this.key(path, true)];
     const url = new URL(`DEL/${keys.map(encodeURIComponent).join("/")}.json`, this.baseUrl);
     const response = await this.request(url.toString());
-    assertSuccess(response.status, `Could not delete Webdis keys for "${path}"`);
+    assertSuccess(response.status, `Could not delete Webdis keys for "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 }
 
@@ -1539,6 +1719,7 @@ export class BoxProvider implements CloudProvider {
       contentType,
       throw: false,
     });
+    if (response.status >= 400) checkStorageCapacity(response.status, response.text);
     if (response.status < 200 || response.status >= 300) throw new Error(`Box request failed (HTTP ${response.status}): ${response.text.slice(0, 250)}`);
     return response;
   }
@@ -1559,26 +1740,43 @@ export class BoxProvider implements CloudProvider {
     return items;
   }
 
-  private async ensureFolder(parentId: string, name: string): Promise<string> {
+  private async ensureFolder(parentId: string, name: string): Promise<string>;
+  private async ensureFolder(parentId: string, name: string, create: boolean): Promise<string | undefined>;
+  private async ensureFolder(parentId: string, name: string, create = true): Promise<string | undefined> {
     const existing = (await this.children(parentId)).filter((item) => item.type === "folder" && item.name === name);
     if (existing.length > 1) throw new Error(`Box has duplicate folders named "${name}".`);
     if (existing.length) return existing[0].id;
+    if (!create) return undefined;
     const response = await this.api("/folders", "POST", JSON.stringify({ name, parent: { id: parentId } }), "application/json");
     return (response.json as BoxItem).id;
   }
 
-  private async rootFolder(): Promise<string> {
+  private async rootFolder(): Promise<string>;
+  private async rootFolder(create: boolean): Promise<string | undefined>;
+  private async rootFolder(create = true): Promise<string | undefined> {
     if (this.rootId) return this.rootId;
     let parent = "0";
-    for (const segment of this.rootPath.split("/").filter(Boolean)) parent = await this.ensureFolder(parent, segment);
+    for (const segment of this.rootPath.split("/").filter(Boolean)) {
+      const folder = await this.ensureFolder(parent, segment, create);
+      if (!folder) return undefined;
+      parent = folder;
+    }
     this.rootId = parent;
     return parent;
   }
 
-  async list(): Promise<FileEntry[]> {
+  async storageQuota(): Promise<StorageQuota> {
+    const response = await this.api("/users/me?fields=space_amount,space_used");
+    const { space_amount, space_used } = response.json as { space_amount?: number; space_used?: number };
+    return quotaFromUsage(space_amount, space_used);
+  }
+
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
     this.fileIds.clear();
+    const root = await this.rootFolder(createMissingFolder);
+    if (!root) return [];
     const output: FileEntry[] = [];
-    const queue: Array<{ id: string; path: string }> = [{ id: await this.rootFolder(), path: "" }];
+    const queue: Array<{ id: string; path: string }> = [{ id: root, path: "" }];
     while (queue.length) {
       const folder = queue.shift()!;
       for (const item of await this.children(folder.id)) {
@@ -1616,7 +1814,7 @@ export class BoxProvider implements CloudProvider {
       ? `https://upload.box.com/api/2.0/files/${encodeURIComponent(existing[0].id)}/content`
       : "https://upload.box.com/api/2.0/files/content";
     const response = await this.api(url, "POST", body, `multipart/form-data; boundary=${boundary}`);
-    if (response.status !== 201 && response.status !== 202) assertSuccess(response.status, `Could not upload Box file "${path}"`);
+    if (response.status !== 201 && response.status !== 202) assertSuccess(response.status, `Could not upload Box file "${path}"`, response.status >= 400 ? response.text : undefined);
   }
 
   async delete(path: string): Promise<void> {
@@ -1626,50 +1824,132 @@ export class BoxProvider implements CloudProvider {
   }
 }
 
-export async function connectBox(settings: PluginSettings): Promise<void> {
-  if (Platform.isMobile) throw new Error("Box sign-in needs a local browser callback and must be connected on desktop. After connecting there, securely transfer the plugin settings to this device.");
-  if (!settings.boxClientId.trim() || !settings.boxClientSecret) throw new Error("Enter the Box client ID and client secret first.");
-  const redirect = new URL(settings.boxRedirectUri);
-  if (redirect.protocol !== "http:" || !["localhost", "127.0.0.1"].includes(redirect.hostname) || !redirect.port) throw new Error("Box redirect URI must be a localhost URL with an explicit port, for example http://localhost:53682/callback.");
-  const http = await import("http");
+interface BoxSignInOptions {
+  onRedirect?: (uri: string) => void;
+  signal?: AbortSignal;
+}
+
+function boxRedirectMismatch(uri: string): Error {
+  return new Error(`Box rejected the redirect URL ${uri}. In Box Developer Console, open this app's Configuration, add the exact URL under OAuth 2.0 Redirect URI, and save.`);
+}
+
+function requestBoxCode(clientId: string, redirectUri: string, redirect: URL, options: BoxSignInOptions): Promise<string | undefined> {
+  const http = loadDesktopHttp();
   const state = Array.from(crypto.getRandomValues(new Uint8Array(24))).map((value) => value.toString(16).padStart(2, "0")).join("");
-  const callback = new Promise<string>((resolve, reject) => {
+  return new Promise<string | undefined>((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: unknown, code?: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      options.signal?.removeEventListener("abort", cancel);
+      server.close();
+      if (error) reject(error);
+      else resolve(code);
+    };
+    const cancel = () => finish(new DOMException("Box sign-in was cancelled.", "AbortError"));
     const server = http.createServer((request, response) => {
-      const callbackUrl = new URL(request.url ?? "/", settings.boxRedirectUri);
+      const callbackUrl = new URL(request.url ?? "/", redirectUri);
       if (callbackUrl.pathname !== redirect.pathname) { response.writeHead(404).end("Not found."); return; }
-      if (callbackUrl.searchParams.get("state") !== state) { response.writeHead(400).end("OAuth state mismatch."); window.clearTimeout(timeout); server.close(); reject(new Error("Box sign-in state did not match.")); return; }
+      if (callbackUrl.searchParams.get("state") !== state) { response.writeHead(400).end("OAuth state mismatch."); return; }
       const error = callbackUrl.searchParams.get("error");
-      if (error) { response.writeHead(400).end("Box sign-in was cancelled."); window.clearTimeout(timeout); server.close(); reject(new Error(`Box sign-in failed: ${error}`)); return; }
       const code = callbackUrl.searchParams.get("code");
-      if (!code) { response.writeHead(400).end("Box did not return an authorization code."); window.clearTimeout(timeout); server.close(); reject(new Error("Box did not return an authorization code.")); return; }
-      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end("<p>Box connected. Return to Obsidian.</p>");
-      window.clearTimeout(timeout); server.close(); resolve(code);
+      if (error || !code) {
+        response.writeHead(400).end("Box sign-in failed. Return to Obsidian.");
+        finish(error === "redirect_uri_mismatch" ? boxRedirectMismatch(redirectUri) : new Error(
+          error ? `Box sign-in failed: ${error}` : "Box did not return an authorization code.",
+        ));
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end("<p>Box authorized. Return to Obsidian.</p>");
+      finish(undefined, code);
     });
-    const timeout = window.setTimeout(() => { server.close(); reject(new Error("Box sign-in timed out.")); }, 5 * 60_000);
-    server.once("error", (error) => { window.clearTimeout(timeout); reject(new Error(`Could not open the Box callback listener: ${error.message}`)); });
+    const timeout = window.setTimeout(
+      () => finish(new Error(`Box sign-in timed out. Verify that ${redirectUri} is registered for this Box app.`)),
+      5 * 60_000,
+    );
+    if (options.signal?.aborted) {
+      cancel();
+      return;
+    }
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "EADDRINUSE" || error.code === "EACCES") finish();
+      else finish(new Error(`Could not open the Box callback listener: ${error.message}`));
+    });
     server.listen(Number(redirect.port), redirect.hostname, () => {
+      if (settled) return;
       const auth = new URL("https://account.box.com/api/oauth2/authorize");
-      auth.search = new URLSearchParams({ response_type: "code", client_id: settings.boxClientId.trim(), redirect_uri: settings.boxRedirectUri, state }).toString();
-      window.open(auth.toString());
+      auth.search = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirectUri, state }).toString();
+      try {
+        options.onRedirect?.(redirectUri);
+        window.open(auth.toString());
+      } catch (error) {
+        finish(error);
+      }
     });
   });
-  const code = await callback;
+}
+
+export const connectBox = singleSignIn(async (settings: PluginSettings, options: BoxSignInOptions = {}): Promise<void> => {
+  if (Platform.isMobile) throw new Error("Box sign-in needs a local browser callback and must be connected on desktop. After connecting there, securely transfer the plugin settings to this device.");
+  if (!settings.boxClientId.trim() || !settings.boxClientSecret) throw new Error("Enter the Box client ID and client secret first.");
+  const clientId = settings.boxClientId.trim();
+  const clientSecret = settings.boxClientSecret;
+  const redirects = [...new Set(settings.boxRedirectUri.split(/\r?\n/).map((value) => value.trim()).filter(Boolean))]
+    .map((uri) => {
+      const url = new URL(uri);
+      if (url.protocol !== "http:" || !["localhost", "127.0.0.1"].includes(url.hostname) ||
+          Number(url.port) <= 0 || url.username || url.password || url.hash) {
+        throw new Error("Enter registered Box localhost redirect URLs with explicit ports, one per line.");
+      }
+      return { uri, url };
+    });
+  if (!redirects.length) throw new Error("Enter at least one registered Box redirect URL.");
+  let authorization: { code: string; uri: string } | undefined;
+  for (const { uri, url } of redirects) {
+    const code = await requestBoxCode(clientId, uri, url, options);
+    if (code) {
+      authorization = { code, uri };
+      break;
+    }
+  }
+  if (!authorization) {
+    throw new Error("No registered Box callback port is available. Register another localhost redirect URL in Box Developer Console and add it to OCloudSync.");
+  }
   const response = await requestUrl({
     url: "https://api.box.com/oauth2/token",
     method: "POST",
     contentType: "application/x-www-form-urlencoded",
-    body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: settings.boxClientId.trim(), client_secret: settings.boxClientSecret, redirect_uri: settings.boxRedirectUri }).toString(),
+    body: new URLSearchParams({ grant_type: "authorization_code", code: authorization.code, client_id: clientId, client_secret: clientSecret, redirect_uri: authorization.uri }).toString(),
     throw: false,
   });
-  const data = response.json as { access_token?: string; refresh_token?: string; expires_in?: number; error_description?: string };
-  if (response.status < 200 || response.status >= 300 || !data.access_token || !data.refresh_token) throw new Error(`Box connection failed: ${data.error_description ?? response.status}`);
+  if (options.signal?.aborted) throw new DOMException("Box sign-in was cancelled.", "AbortError");
+  const data = response.json as { access_token?: string; refresh_token?: string; expires_in?: number; error?: string; error_description?: string };
+  if (response.status < 200 || response.status >= 300 || !data.access_token || !data.refresh_token) {
+    if (data.error === "redirect_uri_mismatch" || /redirect.uri.*(?:match|invalid)/i.test(data.error_description ?? "")) {
+      throw boxRedirectMismatch(authorization.uri);
+    }
+    throw new Error(`Box connection failed: ${data.error_description ?? data.error ?? response.status}`);
+  }
   settings.boxAccessToken = data.access_token;
   settings.boxRefreshToken = data.refresh_token;
   settings.boxAccessTokenExpiresAt = Date.now() + (data.expires_in ?? 3600) * 1000;
-}
+});
 
-export function createProvider(settings: PluginSettings): CloudProvider {
-  switch (settings.provider) {
+export function createProvider(settings: PluginSettings, kind = settings.provider): CloudProvider {
+  if (isNamedWebDavProvider(kind)) {
+    const setup = NAMED_WEBDAV_SETUP[kind];
+    const webdavUrl = settings[`${kind}Url`].trim() || ("defaultUrl" in setup ? setup.defaultUrl : "");
+    const webdavUsername = settings[`${kind}Username`].trim();
+    const webdavPassword = settings[`${kind}Password`];
+    if (!webdavUrl || !webdavUsername || !webdavPassword) {
+      throw new Error(`Complete the ${setup.name} WebDAV connection settings first.`);
+    }
+    return new WebDavProvider({ remoteFolder: settings.remoteFolder, webdavUrl, webdavUsername, webdavPassword });
+  }
+
+  switch (kind) {
     case "google-drive":
       return new GoogleDriveProvider(settings);
     case "webdav":
@@ -1690,18 +1970,22 @@ export function createProvider(settings: PluginSettings): CloudProvider {
       return new WebdisProvider(settings);
     case "box":
       return new BoxProvider(settings);
+    case "github":
+      return new GitHubProvider(settings);
     default:
-      throw new Error(`Unsupported cloud provider: ${settings.provider}`);
+      throw new Error(`Unsupported cloud provider: ${kind}`);
   }
 }
 
-export async function connectGoogleDrive(settings: PluginSettings): Promise<void> {
+let googleSignInUrl: string | undefined;
+
+export const connectGoogleDrive = singleSignIn(async (settings: PluginSettings): Promise<void> => {
   if (Platform.isMobile) throw new Error("Google's current desktop OAuth callback cannot be opened by Obsidian Mobile. Connect Google Drive on desktop, then securely transfer the plugin settings to this device.");
   if (!settings.googleClientId.trim()) {
     throw new Error("Enter a Google OAuth desktop client ID before connecting.");
   }
 
-  const http = await import("http");
+  const http = loadDesktopHttp();
   const verifier = Array.from(crypto.getRandomValues(new Uint8Array(32)))
     .map((value) => value.toString(16).padStart(2, "0"))
     .join("");
@@ -1789,12 +2073,22 @@ export async function connectGoogleDrive(settings: PluginSettings): Promise<void
           code_challenge_method: "S256",
           state,
         }).toString();
-        window.open(authUrl.toString());
+        googleSignInUrl = authUrl.toString();
+        try {
+          window.open(googleSignInUrl);
+        } catch (error) {
+          settled = true;
+          window.clearTimeout(timeout);
+          server.close();
+          reject(error);
+        }
       });
     }
   );
 
-  const { code, redirectUri } = await callbackCode;
+  const { code, redirectUri } = await callbackCode.finally(() => {
+    googleSignInUrl = undefined;
+  });
   const response = await requestUrl({
     url: "https://oauth2.googleapis.com/token",
     method: "POST",
@@ -1821,4 +2115,11 @@ export async function connectGoogleDrive(settings: PluginSettings): Promise<void
   settings.googleAccessToken = tokens.access_token ?? "";
   settings.googleAccessTokenExpiresAt =
     Date.now() + (tokens.expires_in ?? 3600) * 1000;
-}
+}, (notify) => {
+  if (!googleSignInUrl) return;
+  try {
+    window.open(googleSignInUrl);
+  } catch {
+    notify("Could not reopen the browser. Use the existing Google sign-in tab.");
+  }
+});

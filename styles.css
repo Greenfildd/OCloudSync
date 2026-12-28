@@ -100,3 +100,41 @@
     max-height: 45vh;
   }
 }
+
+.ocs-transfer-qr,
+.ocs-qr-video {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 12px auto;
+}
+
+.ocs-transfer-qr {
+  image-rendering: pixelated;
+}
+
+.ocs-qr-video {
+  max-height: 45vh;
+}
+
+.ocs-qr-video[hidden] {
+  display: none;
+}
+
+.ocs-qr-status {
+  text-align: center;
+}
+
+.ocs-sync-storage {
+  margin-block-start: 6px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.ocs-provider-setup-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-block-start: 6px;
+}
