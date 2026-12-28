@@ -69,7 +69,7 @@ test("one vault receives files from multiple clouds and sends local files to bot
   const snapshot = async () => ({ localFiles: await local.provider.list(), remoteFiles: await group.list() });
   const { localFiles, remoteFiles } = await snapshot();
   const result = await synchronize(localFiles, remoteFiles, {}, group.read.bind(group), local.provider.read,
-    group.write.bind(group), local.provider.write, snapshot);
+    group.write.bind(group), (path, data) => local.provider.write(path, data, Date.now()), snapshot);
   assert.equal(result.downloaded, 2);
   assert.equal(result.uploaded, 10);
   assert.equal(new Uint8Array(local.files.get("folder/second.md")!)[0], 22);
