@@ -78,7 +78,7 @@ function mergeText(baseText: string, localText: string, remoteText: string): str
   return merged.join("\n");
 }
 
-const signature = (file: FileEntry): FileSignature => ({
+const signature = (file: FileSignature): FileSignature => ({
   mtime: file.mtime,
   size: file.size,
   ...(file.revision !== undefined ? { revision: file.revision } : {}),
@@ -148,12 +148,27 @@ export async function synchronize(
   locallyEdited: (path: string) => boolean = () => false,
   queuedLocalUpload: (path: string) => boolean = () => false,
   allowConflictCopies: (path: string) => boolean = () => true,
+  canDeleteRemote: (path: string) => boolean = () => true,
+  firstMobileJoin = false,
+  managedPaths: ReadonlySet<string> = new Set(),
+  joiningPaths: ReadonlySet<string> = new Set(),
 ): Promise<SyncResult> {
   const localByPath = new Map(localFiles.map((file) => [file.path, file]));
   const remoteByPath = new Map(remoteFiles.map((file) => [file.path, file]));
   const paths = new Set([...localByPath.keys(), ...remoteByPath.keys()]);
   const conflictedPaths = new Set<string>();
   const result: SyncResult = { uploaded: 0, downloaded: 0, conflicts: [] };
+
+  const localWrites = new Set(managedPaths);
+  const remoteWrites = new Set(managedPaths);
+  const saveLocal = async (path: string, data: ArrayBuffer) => {
+    await writeLocal(path, data);
+    localWrites.add(path);
+  };
+  const saveRemote = async (path: string, data: ArrayBuffer, mtime: number) => {
+    await writeRemote(path, data, mtime);
+    remoteWrites.add(path);
+  };
 
   const preserveBoth = async (path: string): Promise<void> => {
     if (!allowConflictCopies(path)) {
@@ -168,9 +183,9 @@ export async function synchronize(
     const insertAt = dot > slash ? dot : path.length;
     const localCopy = `${path.slice(0, insertAt)}.conflict-local-${stamp}${path.slice(insertAt)}`;
     const remoteCopy = `${path.slice(0, insertAt)}.conflict-remote-${stamp}${path.slice(insertAt)}`;
-    await writeRemote(localCopy, localData, Date.now());
-    await writeLocal(remoteCopy, remoteData);
-    await writeLocal(path, remoteData);
+    await saveRemote(localCopy, localData, Date.now());
+    await saveLocal(remoteCopy, remoteData);
+    await saveLocal(path, remoteData);
     result.uploaded++;
     result.downloaded += 2;
   };
@@ -189,8 +204,8 @@ export async function synchronize(
     if (merged === undefined) return false;
     const bytes = new TextEncoder().encode(merged);
     const buffer = toArrayBuffer(bytes);
-    await writeRemote(path, buffer, Date.now());
-    await writeLocal(path, buffer);
+    await saveRemote(path, buffer, Date.now());
+    await saveLocal(path, buffer);
     result.uploaded++;
     result.downloaded++;
     return true;
@@ -198,7 +213,7 @@ export async function synchronize(
 
   const uploadedVersions = new Map<string, FileSignature>();
   const uploadLocal = async (file: LocalFile) => {
-    await writeRemote(file.path, await readLocal(file.path), file.mtime);
+    await saveRemote(file.path, await readLocal(file.path), file.mtime);
     uploadedVersions.set(file.path, signature(file));
     result.uploaded++;
   };
@@ -209,7 +224,17 @@ export async function synchronize(
     const local = localByPath.get(path);
     const remote = remoteByPath.get(path);
 
-    if (local && queuedLocalUpload(path)) {
+    const history = baseline[path];
+    const rolledBack = local && history && local.mtime < history.local.mtime && !queuedLocalUpload(path);
+    if (local && remote && (firstMobileJoin || joiningPaths.has(path) || (rolledBack && conflictAction === "keep-newer" && remote.mtime >= local.mtime))) {
+      const data = await readRemote(path);
+      if (local.size === data.byteLength && await sameContent(path, readLocal, async () => data)) return;
+      await saveLocal(path, data);
+      result.downloaded++;
+      return;
+    }
+
+    if (local && queuedLocalUpload(path) && (!remote || (history && sameSignature(remote, history.remote)))) {
       if (!remote || local.size !== remote.size || !(await sameContent(path, readLocal, readRemote))) {
         await uploadLocal(local);
       }
@@ -228,11 +253,11 @@ export async function synchronize(
 
     if (!local && remote) {
       const previous = baseline[path];
-      if (deleteRemote && shouldPropagateDeletion(remote, previous?.remote, syncDeletions)) {
+      if (deleteRemote && canDeleteRemote(path) && shouldPropagateDeletion(remote, previous?.remote, syncDeletions)) {
         await deleteRemote(path);
         return;
       }
-      await writeLocal(path, await readRemote(path));
+      await saveLocal(path, await readRemote(path));
       result.downloaded++;
       return;
     }
@@ -261,30 +286,14 @@ export async function synchronize(
       if (preferLocal) {
         await uploadLocal(local);
       } else {
-        await writeLocal(path, await readRemote(path));
+        await saveLocal(path, await readRemote(path));
         result.downloaded++;
       }
       return;
     }
 
-    if (sameMetadata(localSignature, remoteSignature)) {
-      if (await sameContent(path, readLocal, readRemote)) {
-        return;
-      }
-      if (conflictAction === "merge-markdown" && await tryMergeMarkdown(path, baseline[path]?.baseContent)) return;
-      if (conflictAction === "merge-markdown") { await preserveBoth(path); return; }
-      if (conflictAction === "prefer-local") {
-        await uploadLocal(local);
-        return;
-      }
-      if (conflictAction === "keep-both") {
-        await preserveBoth(path);
-        return;
-      }
-      result.conflicts.push(path);
-      conflictedPaths.add(path);
-      return;
-    }
+    // A provider can issue a new revision without changing size or timestamp.
+    if (local.size === remote.size && await sameContent(path, readLocal, readRemote)) return;
 
     if (previous) {
       const localChanged = !sameSignature(localSignature, previous.local);
@@ -293,7 +302,7 @@ export async function synchronize(
       if (localChanged && !remoteChanged) {
         await uploadLocal(local);
       } else if (remoteChanged && !localChanged) {
-        await writeLocal(path, await readRemote(path));
+        await saveLocal(path, await readRemote(path));
         result.downloaded++;
       } else if (conflictAction === "prefer-local") {
         await uploadLocal(local);
@@ -301,19 +310,19 @@ export async function synchronize(
         if (local.size > remote.size) {
           await uploadLocal(local);
         } else {
-          await writeLocal(path, await readRemote(path));
+          await saveLocal(path, await readRemote(path));
           result.downloaded++;
         }
       } else if (conflictAction === "keep-newer" && local.mtime !== remote.mtime) {
         if (local.mtime > remote.mtime) {
           await uploadLocal(local);
         } else {
-          await writeLocal(path, await readRemote(path));
+          await saveLocal(path, await readRemote(path));
           result.downloaded++;
         }
       } else if (conflictAction === "keep-both") {
         await preserveBoth(path);
-      } else if (conflictAction === "merge-markdown") {
+      } else if (conflictAction === "merge-markdown" || conflictAction === "crdt") {
         if (!await tryMergeMarkdown(path, previous.baseContent)) await preserveBoth(path);
       } else {
         result.conflicts.push(path);
@@ -324,18 +333,18 @@ export async function synchronize(
 
     if (conflictAction === "prefer-local") {
       await uploadLocal(local);
-    } else if (conflictAction === "keep-both") {
+    } else if (conflictAction === "keep-both" || conflictAction === "crdt" || conflictAction === "merge-markdown") {
       await preserveBoth(path);
     } else if (local.mtime > remote.mtime) {
       await uploadLocal(local);
     } else if (remote.mtime > local.mtime) {
-      await writeLocal(path, await readRemote(path));
+      await saveLocal(path, await readRemote(path));
       result.downloaded++;
     } else if (conflictAction === "keep-larger" && local.size !== remote.size) {
       if (local.size > remote.size) {
         await uploadLocal(local);
       } else {
-        await writeLocal(path, await readRemote(path));
+        await saveLocal(path, await readRemote(path));
         result.downloaded++;
       }
     } else {
@@ -378,13 +387,24 @@ export async function synchronize(
     }
     const local = refreshedLocal.get(path);
     const remote = refreshedRemote.get(path);
-    const localVersion = uploaded ?? (local && signature(local));
-    if (localVersion && remote) {
+    if (!local && !remote) continue;
+    // A second client may have written after our initial listing. Only record
+    // versions we actually processed, so the next pass still sees that edit.
+    const originalRemote = remoteByPath.get(path);
+    const originalLocal = localByPath.get(path);
+    if ((!remoteWrites.has(path) && !originalRemote) ||
+        (!localWrites.has(path) && !uploaded && !originalLocal)) {
+      if (baseline[path]) nextBaseline[path] = baseline[path];
+      continue;
+    }
+    const localVersion = uploaded ?? (localWrites.has(path) ? local : originalLocal);
+    const remoteVersion = remoteWrites.has(path) ? remote : originalRemote;
+    if (localVersion && remoteVersion) {
       const next: SyncBaseline = {
-        local: localVersion,
-        remote: signature(remote),
+        local: signature(localVersion),
+        remote: signature(remoteVersion),
       };
-      if (local && !locallyEdited(path) && path.toLowerCase().endsWith(".md") && local.size <= 16_384 && storedMergeBaseBytes + local.size <= 512 * 1024) {
+      if (local && sameSignature(local, localVersion) && !locallyEdited(path) && path.toLowerCase().endsWith(".md") && local.size <= 16_384 && storedMergeBaseBytes + local.size <= 512 * 1024) {
         try {
           const bytes = await readLocal(path);
           next.baseContent = new TextDecoder("utf-8", { fatal: true }).decode(bytes);

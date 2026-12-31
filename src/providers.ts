@@ -818,6 +818,7 @@ interface DropboxEntry {
   path_display?: string;
   size?: number;
   client_modified?: string;
+  rev?: string;
 }
 
 const DROPBOX_SCOPES = ["account_info.read", "files.metadata.read", "files.content.read", "files.content.write"];
@@ -833,7 +834,15 @@ function verifyDropboxScopes(scope: unknown): void {
   if (missing.length) throw dropboxPermissionError(missing.join(", "));
 }
 
+export class DropboxRevisionChanged extends Error {
+  constructor() {
+    super("Dropbox changed on another device. Sync again to compare the latest versions.");
+  }
+}
+
 export class DropboxProvider implements CloudProvider {
+  private revisions?: Map<string, string>;
+  private readonly written = new Map<string, string>();
   private readonly settings: PluginSettings;
   private readonly root: string;
   private readonly knownFolders = new Set<string>();
@@ -881,7 +890,7 @@ export class DropboxProvider implements CloudProvider {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
-        ...(contentEndpoint ? { "Dropbox-API-Arg": JSON.stringify(arg) } : {}),
+        ...(contentEndpoint ? { "Dropbox-API-Arg": JSON.stringify(arg).replace(/[\u007f-\uffff]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`) } : {}),
       },
       contentType: contentEndpoint ? (body ? "application/octet-stream" : undefined) : "application/json",
       body: contentEndpoint ? body : JSON.stringify(arg),
@@ -949,13 +958,26 @@ export class DropboxProvider implements CloudProvider {
   }
 
   async list(createMissingFolder = true): Promise<FileEntry[]> {
-    if (createMissingFolder) await this.serializeWrite(() => this.ensureFolder(this.root));
     const entries: FileEntry[] = [];
-    let page = await this.api("files/list_folder", { path: this.root ? `/${this.root}` : "", recursive: true, include_deleted: false }, undefined, false, !createMissingFolder);
-    if (!createMissingFolder && page.status === 409) {
+    const revisions = new Map<string, string>();
+    const rootPrefix = this.root ? `/${this.root}/` : "/";
+    const listFolder = () => this.api("files/list_folder", {
+      path: this.root ? `/${this.root}` : "",
+      recursive: true,
+      include_deleted: false,
+    }, undefined, false, true);
+    let page = await listFolder();
+    if (page.status === 409) {
       const { error_summary } = page.json as { error_summary?: string };
-      if (this.root && /^path\/not_found(?:\/|$)/.test(error_summary ?? "")) return [];
-      throw new Error("Could not read the Dropbox sync folder.");
+      if (!this.root || !/^path\/not_found(?:\/|$)/.test(error_summary ?? "")) {
+        throw new Error(`Could not read the Dropbox sync folder "${rootPrefix}" (HTTP 409): ${error_summary ?? "Unknown error"}`);
+      }
+      if (!createMissingFolder) { this.revisions = revisions; return []; }
+      await this.serializeWrite(() => this.ensureFolder(this.root));
+      page = await listFolder();
+      if (page.status === 409) throw new Error(`Could not read the newly created Dropbox sync folder "${rootPrefix}".`);
+    } else {
+      this.knownFolders.add(this.root.toLowerCase());
     }
     let data = page.json as { entries?: DropboxEntry[]; has_more?: boolean; cursor?: string };
     const addEntries = (items: DropboxEntry[]) => {
@@ -963,18 +985,30 @@ export class DropboxProvider implements CloudProvider {
         if (!item.path_display) continue;
         if (item[".tag"] === "folder") this.knownFolders.add(cleanPath(item.path_display).toLowerCase());
         if (item[".tag"] !== "file") continue;
-        const rootPrefix = this.root ? `/${this.root}/` : "/";
-        if (!item.path_display.startsWith(rootPrefix)) continue;
-        const path = item.path_display.slice(rootPrefix.length);
-        entries.push({ path, mtime: item.client_modified ? Date.parse(item.client_modified) || 0 : 0, size: item.size ?? 0, isFolder: false });
+        // Dropbox paths are case-insensitive, but keep the file's display casing.
+        const segments = item.path_display.split("/");
+        const prefixLength = rootPrefix.split("/").length - 1;
+        if (`${segments.slice(0, prefixLength).join("/")}/`.toLowerCase() !== rootPrefix.toLowerCase()) continue;
+        const path = segments.slice(prefixLength).join("/");
+        if (!item.rev) throw new Error("Missing Dropbox file revision.");
+        revisions.set(path, item.rev);
+        entries.push({ path, revision: "dropbox:" + item.rev, mtime: item.client_modified ? Date.parse(item.client_modified) || 0 : 0, size: item.size ?? 0, isFolder: false });
       }
     };
-    addEntries(data.entries ?? []);
-    while (data.has_more && data.cursor) {
+    if (!Array.isArray(data.entries)) throw new Error("Incomplete Dropbox listing.");
+    addEntries(data.entries);
+    while (data.has_more) {
+      if (!data.cursor) throw new Error("Incomplete Dropbox listing.");
       page = await this.api("files/list_folder/continue", { cursor: data.cursor });
       data = page.json as typeof data;
-      addEntries(data.entries ?? []);
+      if (!Array.isArray(data.entries)) throw new Error("Incomplete Dropbox listing.");
+      addEntries(data.entries);
     }
+    for (const [path, rev] of this.written) {
+      if (revisions.get(path) !== rev) throw new DropboxRevisionChanged();
+    }
+    this.written.clear();
+    this.revisions = revisions;
     return entries;
   }
 
@@ -986,16 +1020,28 @@ export class DropboxProvider implements CloudProvider {
     await this.serializeWrite(async () => {
       const parent = cleanPath(path).split("/").slice(0, -1).join("/");
       await this.ensureFolder([this.root, parent].filter(Boolean).join("/"));
-      await this.api("files/upload", {
-        path: this.path(path), mode: "overwrite", autorename: false, mute: true, strict_conflict: true,
+      const rev = this.revisions?.get(path);
+      const mode = rev ? { ".tag": "update", update: rev } : this.revisions ? "add" : "overwrite";
+      const response = await this.api("files/upload", {
+        path: this.path(path), mode, autorename: false, mute: true, strict_conflict: true,
         client_modified: new Date(mtime).toISOString(),
-      }, data, true);
+      }, data, true, true);
+      if (response.status === 409) throw new DropboxRevisionChanged();
+      const uploaded = response.json as DropboxEntry;
+      if (!uploaded.rev) throw new Error("Missing Dropbox upload revision.");
+      this.revisions?.set(path, uploaded.rev);
+      this.written.set(path, uploaded.rev);
     });
   }
 
   async delete(path: string): Promise<void> {
     await this.serializeWrite(async () => {
-      await this.api("files/delete_v2", { path: this.path(path) });
+      const rev = this.revisions?.get(path);
+      if (this.revisions && !rev) throw new DropboxRevisionChanged();
+      const response = await this.api("files/delete_v2", { path: this.path(path), parent_rev: rev }, undefined, false, true);
+      if (response.status === 409) throw new DropboxRevisionChanged();
+      this.revisions?.delete(path);
+      this.written.delete(path);
     });
   }
 }
@@ -1530,9 +1576,13 @@ export class PCloudProvider implements CloudProvider {
     return quotaFromUsage(quota, usedquota);
   }
 
-  async list(): Promise<FileEntry[]> {
+  async list(createMissingFolder = true): Promise<FileEntry[]> {
     this.fileIds.clear();
-    const response = await this.api("listfolder", { path: this.root ? `/${this.root}` : "/", recursive: "1" });
+    if (createMissingFolder && this.root) await this.ensureFolder(this.root);
+    const response = await this.api("listfolder", { path: this.root ? `/${this.root}` : "/", recursive: "1" }).catch((error) => {
+      if (!createMissingFolder && error instanceof Error && /directory does not exist|directory not found|result 2005/i.test(error.message)) return { result: 0, contents: [] } as PCloudResponse;
+      throw error;
+    });
     const output: FileEntry[] = [];
     this.flatten(response.metadata?.contents ?? response.contents ?? [], "", output);
     return output;

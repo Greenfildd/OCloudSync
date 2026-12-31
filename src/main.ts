@@ -1,3 +1,4 @@
+import { DIRECTORY, discoverLegacyVault, discoverVault, registerVault } from "./vault-discovery";
 import { DistributedProvider } from "./distributed-provider";
 import {
   Notice,
@@ -9,7 +10,7 @@ import {
   Setting,
   TFile,
 } from "obsidian";
-import { connectBox, connectDropbox, connectGoogleDrive, connectOneDrive, createProvider } from "./providers";
+import { DropboxRevisionChanged, connectBox, connectDropbox, connectGoogleDrive, connectOneDrive, createProvider } from "./providers";
 import { CloudStorageFullError, isTransientNetworkError, networkIsOffline } from "./cloud-errors";
 import { GitHubGitCache, GitHubGitProvider } from "./github-git";
 import { GitBranchChangedError, GitHubMobileGitProvider } from "./github";
@@ -31,7 +32,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 const MAX_PATH_SEGMENT_BYTES = 100;
-const MAX_NOTE_EDIT_IDLE_SECONDS = 3600;
+const MAX_NOTE_EDIT_IDLE_SECONDS = 15;
 const BACKUP_RETRY_DELAY = 10 * 60_000;
 const LARGE_SYNC_FILE_COUNT = 20;
 const LARGE_SYNC_DELETION_COUNT = 5;
@@ -97,13 +98,13 @@ function trackProviderErrors(provider: CloudProvider): CloudProvider {
       if (networkIsOffline()) throw new Error("Network error: offline.");
       return await operation();
     } catch (error) {
-      if (error instanceof GitBranchChangedError) throw error;
+      if (error instanceof GitBranchChangedError || error instanceof DropboxRevisionChanged) throw error;
       throw new ProviderSyncError(error);
     }
   };
 
   return {
-    list: () => request(() => provider.list()),
+    list: (create) => request(() => provider.list(create)),
     read: (path) => request(() => provider.read(path)),
     write: (path, data, mtime) => request(() => provider.write(path, data, mtime)),
     delete: (path) => request(() => provider.delete(path)),
@@ -166,6 +167,7 @@ export default class MyCloudSyncPlugin extends Plugin {
       syncOnSave: saved.syncOnSave !== false,
       noteEditIdleSeconds: isValidNoteEditIdleSeconds(saved.noteEditIdleSeconds) ? saved.noteEditIdleSeconds : DEFAULT_SETTINGS.noteEditIdleSeconds,
       showStorageUsage: saved.showStorageUsage === true,
+      autoConnectVault: saved.autoConnectVault === true,
       autoProviderFailover: saved.autoProviderFailover === true,
       scheduledSync: saved.scheduledSync === true,
       scheduledSyncMinutes: this.validInterval(saved.scheduledSyncMinutes),
@@ -180,6 +182,7 @@ export default class MyCloudSyncPlugin extends Plugin {
       syncPlugins: saved.syncPlugins === true,
       excludedPluginIds: typeof saved.excludedPluginIds === "string" ? saved.excludedPluginIds : "",
       conflictAction: saved.conflictAction === "keep-newer-local-tie" || saved.conflictAction === "keep-larger" || saved.conflictAction === "keep-both" || saved.conflictAction === "merge-markdown" || saved.conflictAction === "crdt" || saved.conflictAction === "prefer-local" ? saved.conflictAction : "keep-newer",
+      pendingLocalFiles: saved.pendingLocalFiles ?? {},
       deviceId: typeof saved.deviceId === "string" && saved.deviceId ? saved.deviceId : crypto.randomUUID(),
       oneDriveFullAccess: saved.oneDriveFullAccess === true,
       encryptionMigrationPending: saved.encryptionMigrationPending === true,
@@ -228,11 +231,13 @@ export default class MyCloudSyncPlugin extends Plugin {
       }
     }));
     this.registerEvent(this.app.vault.on("delete", (file) => {
+      this.recordLocalDeletion(file.path);
       this.notesAwaitingSave.delete(file.path);
       this.queuedNoteUploads.delete(file.path);
       this.onVaultChange(file.path);
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      this.recordLocalDeletion(oldPath);
       if (this.notesAwaitingSave.delete(oldPath)) this.notesAwaitingSave.add(file.path);
       if (this.queuedNoteUploads.delete(oldPath)) this.queuedNoteUploads.add(file.path);
       this.onVaultChange(oldPath);
@@ -282,6 +287,7 @@ export default class MyCloudSyncPlugin extends Plugin {
       settings: {
         ...this.settings,
         deviceId: "",
+        pendingLocalFiles: {},
         baseline: {},
         logText: "",
         syncRecoveryPending: false,
@@ -378,8 +384,8 @@ export default class MyCloudSyncPlugin extends Plugin {
     imported.provider = PROVIDER_KINDS.find((kind) => kind === source.provider) ?? DEFAULT_SETTINGS.provider;
     imported.deviceId = this.settings.deviceId;
     imported.githubSyncMode = source.githubSyncMode === "git" ? "git" : "api";
-    if (pairedDevice && imported.conflictAction === "prefer-local") imported.conflictAction = "keep-newer";
     imported.conflictAction = conflictActions.includes(String(source.conflictAction)) ? source.conflictAction as PluginSettings["conflictAction"] : DEFAULT_SETTINGS.conflictAction;
+    if (pairedDevice && imported.conflictAction === "prefer-local") imported.conflictAction = "keep-newer";
     imported.encryptionMethod = source.encryptionMethod === "openssl-aes-cbc" ? "openssl-aes-cbc" : "aes-gcm";
     imported.encryptedFolderNameLimit = validEncryptedFolderNameLimit(source.encryptedFolderNameLimit);
     imported.encryptionMethodTarget = source.encryptionMethodTarget === "openssl-aes-cbc" ? "openssl-aes-cbc" : "aes-gcm";
@@ -606,6 +612,13 @@ export default class MyCloudSyncPlugin extends Plugin {
       }
     }
     await this.saveSettings();
+  }
+
+  private recordLocalDeletion(path: string): void {
+    const entry = this.settings.baseline[path];
+    if (!entry || !this.settings.syncDeletions || this.applyingSyncPaths.has(path)) return;
+    entry.deletedOnDevice = this.settings.deviceId;
+    void this.saveSettings().catch(() => this.addLog("Could not save local deletion history.", "WARN"));
   }
 
   private onVaultChange(path: string, force = false, savedNote = false): void {
@@ -868,7 +881,16 @@ export default class MyCloudSyncPlugin extends Plugin {
       const started = `Cloud sync started${manual ? " (manual)" : " (automatic)"}.`;
       if (quiet || resumingNetworkRetry) this.addLog(started);
       else this.notify(started);
+      const directory = this.settings.autoConnectVault ? await this.connectVault(this.settings.encryptionPassword) : undefined;
+      if (this.cancelSyncRequested) throw new Error("SYNC_CANCELLED");
       const { result, switched } = await this.syncWithAvailableProvider(manual);
+      if (directory && !switched) {
+        const { remoteFolder, encryptionPassword, encryptionMethod } = this.settings;
+        const registry = this.discoveryProvider(DIRECTORY);
+        await registry.list();
+        await registerVault(registry, remoteFolder, encryptionPassword, encryptionMethod);
+        this.addLog("Registered the vault for automatic connection.");
+      }
       if (switched) {
         this.settingsTab?.refreshProviderSettings();
         this.notify(`Switched cloud provider to ${this.settings.provider}.`);
@@ -950,6 +972,53 @@ export default class MyCloudSyncPlugin extends Plugin {
     if (this.unloading && !this.isSyncing && !this.isChangingEncryption) {
       void this.githubGitCache.close().catch((error) => console.error("Could not remove the temporary OCloudSync Git repository", error));
     }
+  }
+
+  private discoveryProvider(folder: string): CloudProvider {
+    // Forward OAuth token rotation to the live settings without changing the vault path.
+    const settings = new Proxy(this.settings, {
+      get(target, key) {
+        return key === "remoteFolder" ? folder : Reflect.get(target, key);
+      },
+    });
+    return trackProviderErrors(createProvider(settings));
+  }
+
+  private async connectVault(password: string, applyingPassword = false): Promise<CloudProvider | undefined> {
+    const settings = this.settings;
+    const { provider, baseline, remoteFolder } = settings;
+    const folder = remoteFolder.replace(/\\/g, "/").split("/").filter(Boolean).join("/");
+    const directory = this.discoveryProvider(DIRECTORY);
+    const registered = await discoverVault(directory, folder, password);
+    const vault = registered ?? await discoverLegacyVault(this.discoveryProvider("Obsidian"), folder, password);
+    if (settings !== this.settings || settings.provider !== provider || settings.remoteFolder !== remoteFolder ||
+        settings.baseline !== baseline || !settings.autoConnectVault) throw new Error("Cloud settings changed during discovery.");
+    if (!vault) {
+      settings.remoteFolder = folder;
+      return directory;
+    }
+    const changed = folder !== vault.folder;
+    if (changed && Object.keys(baseline).length) {
+      throw new Error("This device already syncs another folder. Check Remote folder before changing vaults.");
+    }
+    if (!vault.method && password && !applyingPassword) {
+      throw new Error("The discovered vault is unencrypted. Check your password settings before connecting.");
+    }
+    if (changed) {
+      settings.remoteFolder = vault.folder;
+      settings.baseline = {};
+      this.addLog(`Connected to the existing vault on ${provider}.`);
+    }
+    if (vault.method) {
+      settings.encryptionPassword = password;
+      settings.encryptionMethod = vault.method;
+      settings.encryptionMethodTarget = vault.method;
+    }
+    if (changed || (applyingPassword && vault.method)) {
+      await this.saveSettings();
+      this.settingsTab?.refreshProviderSettings();
+    }
+    return registered ? undefined : directory;
   }
 
   private createSyncProvider(kind: ProviderKind): CloudProvider {
@@ -1091,8 +1160,11 @@ export default class MyCloudSyncPlugin extends Plugin {
       await provider.delete(existingRemotePaths.get(path) ?? await remotePath(path));
       remoteChanged = true;
     };
-    const localFiles = await getEligibleLocalFiles();
+    let localFiles = await getEligibleLocalFiles();
     const allRemoteFiles = await listRemote();
+    if (this.settings.autoConnectVault && !password && allRemoteFiles.some(file => /^(~mcs1~|~ossl~)/.test(file.path))) {
+      throw new Error("Encrypted files found. Enter the password from the first device before syncing.");
+    }
     if (this.cancelSyncRequested) throw new Error("SYNC_CANCELLED");
     const allPaths = new Set([
       ...this.app.vault.getFiles().map((file) => file.path),
@@ -1141,7 +1213,47 @@ export default class MyCloudSyncPlugin extends Plugin {
       await provider.write(syncStateRemotePath, password ? await encryptFileWithMethod(data, password, method) : data, Date.now());
     };
     const eligibleRemote = (file: LocalFile) => !folderTooLong(file.path) && this.shouldSync(file.path, file.size);
-    const remoteFiles = allRemoteFiles.filter(eligibleRemote);
+    // A size filter can hide just one side of a pair. Never interpret that
+    // as a deletion, or overwrite the excluded version from the other side.
+    const skipped = new Set(allRemoteFiles.filter(file => !eligibleRemote(file)).map(file => file.path));
+    for (const file of this.app.vault.getFiles()) {
+      if (!this.shouldSync(file.path, file.stat.size)) skipped.add(file.path);
+    }
+    localFiles = localFiles.filter(file => !skipped.has(file.path));
+    const remoteFiles = allRemoteFiles.filter(file => !skipped.has(file.path));
+    // Upgrade old Dropbox snapshots without reporting the entire vault as
+    // changed solely because the previous version did not store revisions.
+    for (const file of remoteFiles) {
+      const entry = baseline[file.path];
+      if (entry && !entry.remote.revision && file.revision?.startsWith("dropbox:") &&
+          entry.remote.mtime === file.mtime && entry.remote.size === file.size && !entry.deletedOnDevice) {
+        baseline[file.path] = { ...entry, remote: { ...entry.remote, revision: file.revision } };
+      }
+    }
+    const firstMobileJoin = Platform.isMobile && !Object.keys(baseline).length && remoteFiles.length > 0;
+    const remotePaths = new Set(remoteFiles.map(file => file.path));
+    const pending = { ...this.settings.pendingLocalFiles };
+    if (firstMobileJoin && localFiles.length) {
+      const backup = await createVaultBackup(this.app.vault.adapter, localFiles, "before-sync", () => this.cancelSyncRequested);
+      this.addLog(`Saved the phone's files before joining the cloud vault: ${backup}.`);
+      for (const file of localFiles) {
+        if (!remotePaths.has(file.path)) pending[file.path] = { size: file.size, mtime: file.mtime };
+      }
+    }
+    const held = new Set<string>();
+    const joiningPaths = new Set<string>();
+    for (const file of localFiles) {
+      if (!Object.prototype.hasOwnProperty.call(pending, file.path)) continue;
+      if (!sameSignature(file, pending[file.path])) delete pending[file.path];
+      else if (remotePaths.has(file.path)) joiningPaths.add(file.path);
+      else held.add(file.path);
+    }
+    if (held.size) {
+      localFiles = localFiles.filter(file => !held.has(file.path));
+      this.addLog(`Kept ${held.size} pre-existing phone files local until edited.`);
+    }
+    this.settings.pendingLocalFiles = pending;
+    if (firstMobileJoin) await this.saveSettings();
     this.addLog(`Found ${localFiles.length} local and ${remoteFiles.length} remote files to compare.`);
     const localByPath = new Map(localFiles.map((file) => [file.path, file]));
     const checkUnedited = (path: string) => {
@@ -1183,7 +1295,7 @@ export default class MyCloudSyncPlugin extends Plugin {
         await this.app.vault.adapter.writeBinary(path, data);
       });
     const remoteByPath = new Map(remoteFiles.map((file) => [file.path, file]));
-    const excludedFromBaseline = (path: string) => folderTooLong(path) || this.isExcludedPluginFile(path);
+    const excludedFromBaseline = (path: string) => skipped.has(path) || folderTooLong(path) || this.isExcludedPluginFile(path);
     const knownPaths = Object.keys(baseline).filter((path) => !excludedFromBaseline(path));
     const changedKnownPaths = knownPaths.filter((path) => {
       const previous = baseline[path];
@@ -1198,12 +1310,14 @@ export default class MyCloudSyncPlugin extends Plugin {
     const otherChanges = changedKnownPaths.filter((path) => !deferred(path) && !(queuedUploads.has(path) && localByPath.has(path))).length;
     const needsMassChangeConfirmation = otherChanges > 0 && otherChanges * 2 >= knownPaths.length;
     const { syncDeletions, confirmMassDeletions, deletionConfirmationThreshold } = this.settings;
+    const canDeleteRemote = (path: string) => baseline[path]?.deletedOnDevice === this.settings.deviceId;
     const localDeletions = localFiles.filter((file) => !deferred(file.path) && !queuedUploads.has(file.path) && !remoteByPath.has(file.path) &&
       shouldPropagateDeletion(file, baseline[file.path]?.local, syncDeletions)).length;
-    const remoteDeletions = new Set(remoteFiles.filter((file) => !deferred(file.path) && !localByPath.has(file.path) &&
+    const remoteDeletions = new Set(remoteFiles.filter((file) => !deferred(file.path) && !localByPath.has(file.path) && canDeleteRemote(file.path) &&
       shouldPropagateDeletion(file, baseline[file.path]?.remote, syncDeletions)).map((file) => file.path));
     const deletions = localDeletions + remoteDeletions.size;
-    const exceedsDeletionLimit = confirmMassDeletions && deletions > deletionConfirmationThreshold;
+    const effectiveLimit = confirmMassDeletions ? deletionConfirmationThreshold : LARGE_SYNC_DELETION_COUNT - 1;
+    const exceedsDeletionLimit = deletions > effectiveLimit;
     if (exceedsDeletionLimit || needsMassChangeConfirmation) {
       if (!manual && !exceedsDeletionLimit) throw new Error("SYNC_PROTECTED");
       if (this.cancelSyncRequested) throw new Error("SYNC_CANCELLED");
@@ -1211,7 +1325,7 @@ export default class MyCloudSyncPlugin extends Plugin {
       const warnings: string[] = [];
       if (exceedsDeletionLimit) {
         const fileCount = deletions === 1 ? "1 file" : `${deletions} files`;
-        warnings.push(`This sync will delete ${fileCount} (${localDeletions} on this device and ${remoteDeletions.size} in the cloud), exceeding your limit of ${deletionConfirmationThreshold}.`);
+        warnings.push(`This sync will delete ${fileCount} (${localDeletions} on this device and ${remoteDeletions.size} in the cloud), exceeding the safety limit of ${effectiveLimit}.`);
       }
       if (needsMassChangeConfirmation) {
         warnings.push(`This sync may change or remove ${otherChanges} of ${knownPaths.length} previously synced files.`);
@@ -1261,7 +1375,7 @@ export default class MyCloudSyncPlugin extends Plugin {
       }
     }
     if (this.cancelSyncRequested) throw new Error("SYNC_CANCELLED");
-    if (this.settings.conflictAction === "prefer-local") {
+    if (!firstMobileJoin && this.settings.conflictAction === "prefer-local") {
       const primaryPath = ".ocs-system/primary-device.json";
       const markerExists = allRemoteFiles.some((file) => file.path === primaryPath);
       let primary: { deviceId?: unknown } | undefined;
@@ -1304,9 +1418,14 @@ export default class MyCloudSyncPlugin extends Plugin {
     const crdtManagedPaths = new Set<string>();
     for (const remote of remoteFiles) {
       const path = remote.path;
-      if (this.settings.conflictAction !== "crdt" || !path.toLowerCase().endsWith(".md") || !localByPath.has(path)) continue;
+      if (firstMobileJoin || this.settings.conflictAction !== "crdt" || !path.toLowerCase().endsWith(".md") || !localByPath.has(path)) continue;
       if (this.cancelSyncRequested) throw new Error("SYNC_CANCELLED");
       if (deferred(path)) continue;
+      // Applying a stale local text to the latest Yjs document would undo
+      // incoming edits. Let the file synchronizer pull or three-way merge them.
+      const previous = baseline[path];
+      if (!previous || !sameSignature(previous.remote, remote) ||
+          sameSignature(previous.local, localByPath.get(path)!)) continue;
       try {
         const prefix = await crdtPrefix(path);
         let stateFiles = allRemoteFiles.filter((file) => file.path.startsWith(prefix));
@@ -1348,8 +1467,8 @@ export default class MyCloudSyncPlugin extends Plugin {
       writeRemoteData,
       writeUnedited,
       async () => ({
-        localFiles: await getEligibleLocalFiles(),
-        remoteFiles: (await listRemote()).filter(eligibleRemote),
+        localFiles: (await getEligibleLocalFiles()).filter(file => !skipped.has(file.path)),
+        remoteFiles: (await listRemote()).filter(file => !skipped.has(file.path) && eligibleRemote(file)),
       }),
       this.settings.conflictAction,
       async (path) => {
@@ -1378,12 +1497,16 @@ export default class MyCloudSyncPlugin extends Plugin {
       deferred,
       (path) => queuedUploads.has(path),
       (path) => !this.isPluginFile(path),
+      canDeleteRemote,
+      firstMobileJoin,
+      crdtManagedPaths,
+      joiningPaths,
     );
     if (this.settings.conflictAction === "crdt") {
       // Bootstrap CRDT state only for Markdown files that have converged to an
       // identical local and remote value. Other file types keep file-level sync.
       const refreshedRemote = await listRemote();
-      const refreshedRemoteFiles = refreshedRemote.filter(eligibleRemote);
+      const refreshedRemoteFiles = refreshedRemote.filter(file => !skipped.has(file.path) && eligibleRemote(file));
       const refreshedLocalFiles = await getEligibleLocalFiles();
       const refreshedLocalByPath = new Map(refreshedLocalFiles.map((file) => [file.path, file]));
       for (const remote of refreshedRemoteFiles) {
@@ -1429,6 +1552,9 @@ export default class MyCloudSyncPlugin extends Plugin {
       await writeSyncState("complete");
     }
     for (const [path, entry] of excludedBaseline) baseline[path] = entry;
+    for (const path of joiningPaths) {
+      if (baseline[path] && !deferred(path)) delete pending[path];
+    }
     for (const path of queuedUploads) {
       if (!deferred(path)) this.queuedNoteUploads.delete(path);
     }
@@ -1510,6 +1636,10 @@ export default class MyCloudSyncPlugin extends Plugin {
       while (this.isSyncing) await new Promise((resolve) => window.setTimeout(resolve, 100));
       await this.storageUsageRequest?.task;
       const settings = this.settings;
+      if (settings.autoConnectVault && !settings.encryptionPassword && newPassword && !settings.encryptionMigrationPending) {
+        await this.connectVault(newPassword, true);
+        if (settings.encryptionPassword === newPassword) return "complete";
+      }
       const {
         encryptionPassword: oldPassword,
         encryptionMethod: oldMethod,
@@ -1541,6 +1671,11 @@ export default class MyCloudSyncPlugin extends Plugin {
           }
           await this.reencryptCloudFiles(provider, files, oldPassword, newPassword, targetMethod, folderLimit);
           await provider.commit?.();
+        }
+        if (settings.autoConnectVault) {
+          const directory = this.discoveryProvider(DIRECTORY);
+          await directory.list();
+          await registerVault(directory, remoteFolder, newPassword, targetMethod);
         }
       }
 
@@ -1845,8 +1980,21 @@ class MyCloudSyncSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
+      .setName("Auto-connect to an existing vault")
+      .setDesc("Before each sync, look for a vault on the selected account. Enable this on both devices. Enter the same password for an encrypted vault. If several vaults are found, specify Remote folder.")
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.autoConnectVault).onChange(async (enabled) => {
+        if (this.plugin.syncRunning || this.plugin.encryptionConversionInProgress) {
+          toggle.setValue(this.plugin.settings.autoConnectVault);
+          this.plugin.notify("Finish the current operation before changing automatic connection.", "WARN");
+          return;
+        }
+        this.plugin.settings.autoConnectVault = enabled;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
       .setName("Remote folder")
-      .setDesc("Folder path on the cloud. It is created automatically if needed.")
+      .setDesc("Use the same cloud folder on every device. A new vault initially uses a folder based on its local vault name.")
       .addText((text) =>
         text
           .setPlaceholder("Obsidian")
@@ -2247,13 +2395,13 @@ class MyCloudSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Wait after editing a note (seconds)")
       .setDesc("Wait this long after the last edit before starting sync. Set to 0 to disable the delay.")
-      .addText((text) => {
-        text.inputEl.type = "number";
-        text.inputEl.min = "0";
-        text.inputEl.max = String(MAX_NOTE_EDIT_IDLE_SECONDS);
-        text.inputEl.step = "1";
-        text.setValue(String(this.plugin.settings.noteEditIdleSeconds));
-        text.onChange(() => this.plugin.setNoteEditIdleSeconds(text.inputEl.valueAsNumber));
+      .addDropdown((dropdown) => {
+        for (let seconds = 0; seconds <= MAX_NOTE_EDIT_IDLE_SECONDS; seconds++) {
+          dropdown.addOption(String(seconds), `${seconds} seconds`);
+        }
+        dropdown
+          .setValue(String(this.plugin.settings.noteEditIdleSeconds))
+          .onChange((value) => this.plugin.setNoteEditIdleSeconds(Number(value)));
       });
     new Setting(containerEl).setName("Encryption format").setHeading();
     new Setting(containerEl)
@@ -2507,7 +2655,7 @@ class MyCloudSyncSettingTab extends PluginSettingTab {
         }));
     new Setting(containerEl)
       .setName("Dropbox account")
-      .setDesc(this.plugin.settings.dropboxRefreshToken ? "Dropbox is connected." : "Sign in in the browser, then paste the one-time Dropbox code back into Obsidian.")
+      .setDesc(this.plugin.settings.dropboxRefreshToken ? "Dropbox is connected. Use the same Dropbox account, app key, and Remote folder on each device." : "Sign in in the browser, then paste the one-time Dropbox code back into Obsidian.")
       .addButton((button) => button
         .setButtonText(this.plugin.settings.dropboxRefreshToken ? "Reconnect Dropbox" : "Connect Dropbox")
         .onClick(async () => {

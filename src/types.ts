@@ -35,6 +35,7 @@ export interface FileSignature {
 }
 
 export interface SyncBaseline {
+  deletedOnDevice?: string;
   local: FileSignature;
   remote: FileSignature;
   baseContent?: string;
@@ -94,6 +95,7 @@ export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
   showStorageUsage: boolean;
   distributeFiles: boolean;
   distributionMembers: string;
+  autoConnectVault: boolean;
   autoProviderFailover: boolean;
   scheduledSync: boolean;
   scheduledSyncMinutes: number;
@@ -109,6 +111,7 @@ export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
   excludedPluginIds: string;
   conflictAction: "keep-newer" | "keep-newer-local-tie" | "keep-larger" | "keep-both" | "merge-markdown" | "crdt" | "prefer-local";
   deviceId: string;
+  pendingLocalFiles: Record<string, FileSignature>;
   encryptionPassword: string;
   encryptionMethod: EncryptionMethod;
   encryptionMethodTarget: EncryptionMethod;
@@ -189,6 +192,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   showStorageUsage: false,
   distributeFiles: false,
   distributionMembers: "",
+  autoConnectVault: false,
   autoProviderFailover: false,
   scheduledSync: false,
   scheduledSyncMinutes: 30,
@@ -204,6 +208,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   excludedPluginIds: "",
   conflictAction: "keep-newer",
   deviceId: "",
+  pendingLocalFiles: {},
   encryptionPassword: "",
   encryptionMethod: "aes-gcm",
   encryptionMethodTarget: "aes-gcm",
