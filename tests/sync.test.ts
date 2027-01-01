@@ -24,7 +24,7 @@ test("uploads a new local file and snapshots its actual post-sync metadata", asy
     [],
     baseline,
     async () => new ArrayBuffer(0),
-    async () => new ArrayBuffer(4),
+    async () => new TextEncoder().encode("note").buffer,
     async (path) => {
       writes.push(path);
     },
@@ -39,10 +39,11 @@ test("uploads a new local file and snapshots its actual post-sync metadata", asy
   assert.deepEqual(baseline["note.md"], {
     local: { mtime: 100, size: 4 },
     remote: { mtime: 120, size: 4 },
+    baseContent: "note",
   });
 });
 
-test("does not overwrite a file changed on both sides", async () => {
+test("keeps both sides untouched when simultaneous changes have equal timestamps", async () => {
   const baseline: Record<string, SyncBaseline> = {
     "note.md": {
       local: { mtime: 100, size: 4 },
@@ -52,7 +53,7 @@ test("does not overwrite a file changed on both sides", async () => {
   let writeCount = 0;
   const result = await synchronize(
     [file("note.md", 200, 8)],
-    [file("note.md", 300, 12)],
+    [file("note.md", 200, 12)],
     baseline,
     async () => new ArrayBuffer(12),
     async () => new ArrayBuffer(8),
@@ -64,7 +65,7 @@ test("does not overwrite a file changed on both sides", async () => {
     },
     async () => ({
       localFiles: [file("note.md", 200, 8)],
-      remoteFiles: [file("note.md", 300, 12)],
+      remoteFiles: [file("note.md", 200, 12)],
     })
   );
   assert.equal(writeCount, 0);
@@ -105,8 +106,8 @@ test("pulls a remote-only file", async () => {
     [],
     [file("folder/note.md", 500, 7)],
     baseline,
-    async () => new ArrayBuffer(7),
-    async () => new ArrayBuffer(0),
+    async () => new TextEncoder().encode("example").buffer,
+    async () => new TextEncoder().encode("example").buffer,
     async () => {},
     async (path) => {
       downloaded.push(path);
@@ -121,5 +122,19 @@ test("pulls a remote-only file", async () => {
   assert.deepEqual(baseline["folder/note.md"], {
     local: { mtime: 520, size: 7 },
     remote: { mtime: 500, size: 7 },
+    baseContent: "example",
   });
+});
+
+test("keeps the newer remote edit when both sides changed at different times", async () => {
+  const result = await synchronize(
+    [file("note.md", 200, 8)], [file("note.md", 300, 12)],
+    { "note.md": { local: { mtime: 100, size: 4 }, remote: { mtime: 100, size: 4 } } },
+    async () => new ArrayBuffer(12), async () => new ArrayBuffer(8),
+    async () => assert.fail("Should not replace the newer remote file"),
+    async (_, bytes) => { assert.equal(bytes.byteLength, 12); },
+    async () => ({ localFiles: [file("note.md", 300, 12)], remoteFiles: [file("note.md", 300, 12)] }),
+  );
+  assert.equal(result.downloaded, 1);
+  assert.deepEqual(result.conflicts, []);
 });

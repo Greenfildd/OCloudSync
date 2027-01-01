@@ -1,3 +1,6 @@
+import { GitLabProvider } from "./gitlab";
+import { isNamedS3Provider, NAMED_S3_SETUP } from "./named-s3";
+import type { S3Connection } from "./types";
 import { App, Modal, Notice, Platform, requestUrl, Setting } from "obsidian";
 import type {
   CloudProvider,
@@ -623,7 +626,7 @@ export class S3Provider implements CloudProvider {
   private readonly accessKey: string;
   private readonly secretKey: string;
 
-  constructor(settings: PluginSettings) {
+  constructor(settings: S3Connection & Pick<PluginSettings, "remoteFolder">) {
     if (!settings.s3Bucket.trim() || !settings.s3AccessKey.trim() || !settings.s3SecretKey) {
       throw new Error("Enter the S3 bucket, access key, and secret key in plugin settings.");
     }
@@ -1999,6 +2002,21 @@ export function createProvider(settings: PluginSettings, kind = settings.provide
     return new WebDavProvider({ remoteFolder: settings.remoteFolder, webdavUrl, webdavUsername, webdavPassword });
   }
 
+  if (isNamedS3Provider(kind)) {
+    const setup = NAMED_S3_SETUP[kind];
+    const s3Endpoint = settings[`${kind}-s3Endpoint`].trim() || (kind === "tigris" ? setup.endpoint : "");
+    const s3Region = settings[`${kind}-s3Region`].trim() || setup.region;
+    if (!s3Endpoint || !s3Region) throw new Error(`Enter the ${setup.name} endpoint and region in plugin settings.`);
+    return new S3Provider({
+      remoteFolder: settings.remoteFolder,
+      s3Endpoint,
+      s3Region,
+      s3Bucket: settings[`${kind}-s3Bucket`],
+      s3AccessKey: settings[`${kind}-s3AccessKey`],
+      s3SecretKey: settings[`${kind}-s3SecretKey`],
+    });
+  }
+
   switch (kind) {
     case "google-drive":
       return new GoogleDriveProvider(settings);
@@ -2020,6 +2038,8 @@ export function createProvider(settings: PluginSettings, kind = settings.provide
       return new WebdisProvider(settings);
     case "box":
       return new BoxProvider(settings);
+    case "gitlab":
+      return new GitLabProvider(settings);
     case "github":
       return new GitHubProvider(settings);
     default:

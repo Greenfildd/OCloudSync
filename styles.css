@@ -138,3 +138,11 @@
   gap: 6px 12px;
   margin-block-start: 6px;
 }
+
+.ocloudsync-code .hljs-comment { color: var(--code-comment); }
+.ocloudsync-code :is(.hljs-keyword, .hljs-selector-tag) { color: var(--code-keyword); }
+.ocloudsync-code :is(.hljs-string, .hljs-regexp) { color: var(--code-string); }
+.ocloudsync-code :is(.hljs-number, .hljs-literal) { color: var(--code-value); }
+.ocloudsync-code :is(.hljs-title, .hljs-built_in, .hljs-type) { color: var(--code-function); }
+.ocloudsync-code :is(.hljs-attr, .hljs-attribute, .hljs-variable) { color: var(--code-property); }
+.ocloudsync-code :is(.hljs-tag, .hljs-name, .hljs-meta) { color: var(--code-tag); }

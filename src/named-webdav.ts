@@ -5,6 +5,36 @@ export function isNamedWebDavProvider(kind: ProviderKind): kind is NamedWebDavPr
 }
 
 export const NAMED_WEBDAV_SETUP = {
+  infinicloud: {
+    name: "InfiniCLOUD",
+    placeholder: "https://<server>.teracloud.jp/dav/",
+    instructions: "Enable app connections in My Page. Copy the WebDAV Connection URL and enter your user ID and apps password.",
+    links: [{ label: "InfiniCLOUD app connection setup", url: "https://infini-cloud.net/en/support_account_login-settings_apps.html" }],
+  },
+  nextcloud: {
+    name: "Nextcloud",
+    placeholder: "https://<server>/remote.php/dav/files/<username>/",
+    instructions: "Copy the WebDAV URL from Nextcloud Files settings. Generate an app password under Personal settings → Security.",
+    links: [{ label: "Nextcloud WebDAV setup", url: "https://docs.nextcloud.com/server/stable/user_manual/en/files/access_webdav.html" }],
+  },
+  dosya: {
+    name: "Dosya",
+    placeholder: "https://api.dosya.dev/webdav/mount/<workspace>/",
+    instructions: "Copy the endpoint from Integrations → WebDAV. Use your Dosya email and a WebDAV API key with write access.",
+    links: [{ label: "Dosya WebDAV setup", url: "https://help.dosya.dev/integrations/webdav" }],
+  },
+  cloudme: {
+    name: "CloudMe",
+    placeholder: "https://webdav.cloudme.com/<username>",
+    instructions: "Replace <username> with your lowercase CloudMe username. Use your CloudMe credentials.",
+    links: [{ label: "CloudMe WebDAV setup", url: "https://www.cloudme.com/ru/webdav/help" }],
+  },
+  hidrive: {
+    name: "HiDrive",
+    placeholder: "https://webdav.hidrive.ionos.com/users/<username>/",
+    instructions: "Enable WebDAV in HiDrive and enter the HTTPS address of your writable folder and the credentials for your account.",
+    links: [{ label: "HiDrive WebDAV setup", url: "https://www.ionos.de/hilfe/?id=3399" }],
+  },
   koofr: {
     name: "Koofr",
     defaultUrl: "https://app.koofr.net/dav/Koofr",

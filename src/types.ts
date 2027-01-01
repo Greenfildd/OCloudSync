@@ -1,7 +1,10 @@
-export const NAMED_WEBDAV_PROVIDERS = ["koofr", "kdrive", "opendrive", "folderfort", "filen"] as const;
+export const NAMED_WEBDAV_PROVIDERS = ["koofr", "kdrive", "opendrive", "folderfort", "filen", "infinicloud", "nextcloud", "dosya", "cloudme", "hidrive"] as const;
 export type NamedWebDavProvider = typeof NAMED_WEBDAV_PROVIDERS[number];
 
-export const PROVIDER_KINDS = ["webdav", "google-drive", "s3", "azure-blob", "dropbox", "onedrive", "yandex-disk", "pcloud", "webdis", "box", "github", ...NAMED_WEBDAV_PROVIDERS] as const;
+export const NAMED_S3_PROVIDERS = ["oracle", "supabase", "tigris", "fastly-object-storage"] as const;
+export type NamedS3Provider = typeof NAMED_S3_PROVIDERS[number];
+
+export const PROVIDER_KINDS = ["webdav", "google-drive", "s3", "azure-blob", "dropbox", "onedrive", "yandex-disk", "pcloud", "webdis", "box", "github", "gitlab", ...NAMED_WEBDAV_PROVIDERS, ...NAMED_S3_PROVIDERS] as const;
 export type ProviderKind = typeof PROVIDER_KINDS[number];
 export type RibbonAction = "sync" | "settings";
 export type EncryptionMethod = "aes-gcm" | "openssl-aes-cbc";
@@ -39,6 +42,7 @@ export interface SyncBaseline {
   local: FileSignature;
   remote: FileSignature;
   baseContent?: string;
+  packLocal?: FileSignature;
 }
 
 export type WebDavConnection = {
@@ -49,14 +53,29 @@ export type WebDavConnection = {
 
 type NamedWebDavSettings = Record<`${NamedWebDavProvider}${"Url" | "Username" | "Password"}`, string>;
 
-export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
-  provider: ProviderKind;
-  remoteFolder: string;
+export type S3Connection = {
   s3Endpoint: string;
   s3Region: string;
   s3Bucket: string;
   s3AccessKey: string;
   s3SecretKey: string;
+};
+
+type NamedS3Settings = Record<`${NamedS3Provider}-${keyof S3Connection}`, string>;
+
+export interface PluginSettings extends WebDavConnection, NamedWebDavSettings, S3Connection, NamedS3Settings {
+  packSync: boolean;
+  packDisableAt: number;
+  packEnableRequested: boolean;
+  packIntervalMinutes: number;
+  packSizeKiB: number;
+  packEditsPerFile: number;
+  hybridSync: boolean;
+  pauseOnWeakInternet: boolean;
+  lowBatteryThreshold: number;
+  syncMode: "cloud" | "syncthing" | "lan" | "external";
+  provider: ProviderKind;
+  remoteFolder: string;
   azureSasUrl: string;
   dropboxAppKey: string;
   dropboxRefreshToken: string;
@@ -74,6 +93,10 @@ export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
   webdisUrl: string;
   webdisUsername: string;
   webdisPassword: string;
+  gitlabUrl: string;
+  gitlabProject: string;
+  gitlabBranch: string;
+  gitlabToken: string;
   githubRepository: string;
   githubBranch: string;
   githubToken: string;
@@ -91,6 +114,7 @@ export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
   googleAccessTokenExpiresAt: number;
   autoSync: boolean;
   syncOnSave: boolean;
+  syncOnQuit: boolean;
   noteEditIdleSeconds: number;
   showStorageUsage: boolean;
   distributeFiles: boolean;
@@ -108,6 +132,7 @@ export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
   syncConfigFolder: boolean;
   syncBookmarks: boolean;
   syncPlugins: boolean;
+  syncPluginSettings: boolean;
   excludedPluginIds: string;
   conflictAction: "keep-newer" | "keep-newer-local-tie" | "keep-larger" | "keep-both" | "merge-markdown" | "crdt" | "prefer-local";
   deviceId: string;
@@ -129,6 +154,16 @@ export interface PluginSettings extends WebDavConnection, NamedWebDavSettings {
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
+  packSync: false,
+  packDisableAt: 0,
+  packEnableRequested: false,
+  packIntervalMinutes: 15,
+  packSizeKiB: 256,
+  packEditsPerFile: 20,
+  hybridSync: false,
+  pauseOnWeakInternet: false,
+  lowBatteryThreshold: 0,
+  syncMode: "cloud",
   provider: "webdav",
   remoteFolder: "",
   webdavUrl: "",
@@ -149,6 +184,41 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   filenUrl: "",
   filenUsername: "",
   filenPassword: "",
+  infinicloudUrl: "",
+  infinicloudUsername: "",
+  infinicloudPassword: "",
+  nextcloudUrl: "",
+  nextcloudUsername: "",
+  nextcloudPassword: "",
+  dosyaUrl: "",
+  dosyaUsername: "",
+  dosyaPassword: "",
+  cloudmeUrl: "",
+  cloudmeUsername: "",
+  cloudmePassword: "",
+  hidriveUrl: "",
+  hidriveUsername: "",
+  hidrivePassword: "",
+  "oracle-s3Endpoint": "",
+  "oracle-s3Region": "",
+  "oracle-s3Bucket": "",
+  "oracle-s3AccessKey": "",
+  "oracle-s3SecretKey": "",
+  "supabase-s3Endpoint": "",
+  "supabase-s3Region": "",
+  "supabase-s3Bucket": "",
+  "supabase-s3AccessKey": "",
+  "supabase-s3SecretKey": "",
+  "tigris-s3Endpoint": "",
+  "tigris-s3Region": "",
+  "tigris-s3Bucket": "",
+  "tigris-s3AccessKey": "",
+  "tigris-s3SecretKey": "",
+  "fastly-object-storage-s3Endpoint": "",
+  "fastly-object-storage-s3Region": "",
+  "fastly-object-storage-s3Bucket": "",
+  "fastly-object-storage-s3AccessKey": "",
+  "fastly-object-storage-s3SecretKey": "",
   s3Endpoint: "",
   s3Region: "us-east-1",
   s3Bucket: "",
@@ -171,6 +241,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   webdisUrl: "",
   webdisUsername: "",
   webdisPassword: "",
+  gitlabUrl: "https://gitlab.com",
+  gitlabProject: "",
+  gitlabBranch: "",
+  gitlabToken: "",
   githubRepository: "",
   githubBranch: "",
   githubToken: "",
@@ -188,6 +262,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   googleAccessTokenExpiresAt: 0,
   autoSync: true,
   syncOnSave: true,
+  syncOnQuit: true,
   noteEditIdleSeconds: 3,
   showStorageUsage: false,
   distributeFiles: false,
@@ -205,6 +280,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   syncConfigFolder: false,
   syncBookmarks: false,
   syncPlugins: false,
+  syncPluginSettings: false,
   excludedPluginIds: "",
   conflictAction: "keep-newer",
   deviceId: "",

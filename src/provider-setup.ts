@@ -1,3 +1,4 @@
+import { NAMED_S3_SETUP } from "./named-s3";
 import { NAMED_WEBDAV_SETUP } from "./named-webdav";
 import type { ProviderKind } from "./types";
 
@@ -6,6 +7,7 @@ export const PROVIDER_SETUP: Record<ProviderKind, {
   links: { label: string; url: string }[];
 }> = {
   ...NAMED_WEBDAV_SETUP,
+  ...NAMED_S3_SETUP,
   webdav: {
     instructions: "Copy the HTTPS WebDAV address from your server. In Nextcloud, create an app password under Personal settings → Security, then enter it with your username.",
     links: [{ label: "Nextcloud WebDAV setup", url: "https://docs.nextcloud.com/server/stable/user_manual/en/files/access_webdav.html" }],
@@ -63,6 +65,13 @@ export const PROVIDER_SETUP: Record<ProviderKind, {
   box: {
     instructions: "Create a standard OAuth 2.0 app with read and write access. Copy its client ID and secret, and register each localhost redirect URL you enter below. Connect from desktop Obsidian.",
     links: [{ label: "Open Box Developer Console", url: "https://app.box.com/developers/console" }],
+  },
+  gitlab: {
+    instructions: "Create a private project and initialize it with a README. Create an access token with api scope and write access to the project branch. Enter the project path or numeric ID and choose a remote folder for vault files.",
+    links: [
+      { label: "Create GitLab project", url: "https://gitlab.com/projects/new" },
+      { label: "Create GitLab access token", url: "https://gitlab.com/-/user_settings/personal_access_tokens" },
+    ],
   },
   github: {
     instructions: "1. Create a private repository and select Add a README to initialize the branch. 2. Create a fine-grained token, choose Only select repositories, and select that repository. The token form opens with Contents: Read and write prefilled.",

@@ -18,6 +18,30 @@ export function networkIsOffline(): boolean {
   return typeof navigator !== "undefined" && navigator.onLine === false;
 }
 
+interface InternetConnection extends EventTarget {
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+}
+
+export function internetConnection(): InternetConnection | undefined {
+  return typeof navigator === "undefined" ? undefined :
+    (navigator as Navigator & { connection?: InternetConnection }).connection;
+}
+
+export function internetIsWeak(connection = internetConnection()): boolean {
+  if (!connection) return false;
+  return connection.effectiveType === "slow-2g" || connection.effectiveType === "2g" ||
+    (typeof connection.downlink === "number" && connection.downlink < 0.5) ||
+    (typeof connection.rtt === "number" && connection.rtt >= 1000);
+}
+
+export class WeakInternetError extends Error {
+  constructor() {
+    super("Internet connection is too slow for cloud sync.");
+  }
+}
+
 export function isTransientNetworkError(error: unknown): boolean {
   const details = (value: unknown) => {
     if (!value || typeof value !== "object") return String(value);
